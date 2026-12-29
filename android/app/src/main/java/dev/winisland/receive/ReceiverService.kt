@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.*
 import android.content.*
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.net.*
 import android.os.*
 import android.provider.MediaStore
@@ -19,23 +20,24 @@ import java.util.concurrent.TimeUnit
 internal val Context.settings get() = getSharedPreferences("receiver", Context.MODE_PRIVATE)
 internal val Context.pin get() = settings.getString("pin","") ?: ""
 internal val Context.enabled get() = settings.getBoolean("enabled",false) && pin.isNotEmpty()
-internal fun Context.status() = settings.getString("state","Paused") ?: "Paused"
-internal fun Context.refreshTile() = TileService.requestListeningState(this, ComponentName(this, ReceiveTile::class.java))
 
 internal fun Context.setReceiving(active: Boolean) {
     val service = Intent(this, ReceiverService::class.java)
     if (active && pin.isNotEmpty()) {
-        settings.edit().putBoolean("enabled",true).putString("state","Starting").apply()
+        if (receiver.state.active) return
+        settings.edit().putBoolean("enabled",true).remove("state").apply()
+        receiver.update(ReceiverState(Phase.STARTING))
         try {
-            startForegroundService(service)
-        } catch (_: RuntimeException) {
-            settings.edit().putBoolean("enabled",false).putString("state","Open WinIsland to restart").apply()
+            checkNotNull(startForegroundService(service))
+        } catch (e: RuntimeException) {
+            android.util.Log.w("WinIsland","Could not start receiver",e)
+            receiver.update(ReceiverState(Phase.FAILED))
         }
     } else {
-        settings.edit().putBoolean("enabled",false).putString("state","Paused").apply()
+        settings.edit().putBoolean("enabled",false).remove("state").apply()
+        receiver.update(ReceiverState(Phase.OFF))
         stopService(service)
     }
-    refreshTile()
 }
 
 class BootReceiver : BroadcastReceiver() {
@@ -52,11 +54,35 @@ class BootReceiver : BroadcastReceiver() {
 }
 
 class ReceiveTile : TileService() {
+    private val render = { drawTile() }
+    private val pairing = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "pin") drawTile()
+    }
+
     override fun onStartListening() {
         super.onStartListening()
+        receiver.observe(render)
+        settings.registerOnSharedPreferenceChangeListener(pairing)
+        drawTile()
+    }
+
+    override fun onStopListening() {
+        receiver.remove(render)
+        settings.unregisterOnSharedPreferenceChangeListener(pairing)
+        super.onStopListening()
+    }
+
+    private fun drawTile() {
+        val live = receiver.state
+        val paired = pin.isNotEmpty()
+        val on = paired && live.active
+        val detail = if (paired) live.tileText else "Pair a PC"
         qsTile?.apply {
-            state = if (enabled) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-            subtitle = if (pin.isEmpty()) "Pair a PC" else status()
+            state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+            icon = Icon.createWithResource(this@ReceiveTile, if (on) R.drawable.ic_receive else R.drawable.ic_receive_off)
+            subtitle = detail
+            contentDescription = "WinIsland receiving"
+            if (Build.VERSION.SDK_INT >= 30) stateDescription = detail
             updateTile()
         }
     }
@@ -71,22 +97,27 @@ class ReceiveTile : TileService() {
     @SuppressLint("StartActivityAndCollapseDeprecated")
     @Suppress("DEPRECATION")
     private fun act() {
-        if (pin.isEmpty()) {
-            val intent = Intent(this,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (Build.VERSION.SDK_INT >= 34) startActivityAndCollapse(
-                PendingIntent.getActivity(this,0,intent,PendingIntent.FLAG_IMMUTABLE))
-            else startActivityAndCollapse(intent)
-        } else setReceiving(!enabled)
+        if (pin.isNotEmpty()) {
+            setReceiving(!receiver.state.active)
+            if (receiver.state.phase != Phase.FAILED) return
+        }
+        // If Android denied the background start, retry from a visible activity.
+        val intent = Intent(this,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (Build.VERSION.SDK_INT >= 34) startActivityAndCollapse(
+            PendingIntent.getActivity(this,0,intent,PendingIntent.FLAG_IMMUTABLE))
+        else startActivityAndCollapse(intent)
     }
 }
 
 class ReceiverService : Service() {
+    private val main = Handler(Looper.getMainLooper())
     private val control = Executors.newSingleThreadScheduledExecutor()
     private val cm by lazy { getSystemService(ConnectivityManager::class.java) }
     private val notices by lazy { getSystemService(NotificationManager::class.java) }
     private var endpoint: Endpoint? = null
     private var network: Network? = null
     private var current: WifiLink? = null
+    private var blocked = false
     private var registered = false
     @Volatile private var stopped = false
     @Volatile private var generation = 0
@@ -98,15 +129,23 @@ class ReceiverService : Service() {
                 WifiLink(addr.address as Inet4Address,addr.prefixLength,props.interfaceName!!) else null
             submit {
                 if (n != network || link != current) {
+                    if (n != network) blocked = false
                     network = n
                     current = link
                     reconnect()
                 }
             }
         }
+        override fun onBlockedStatusChanged(n: Network, isBlocked: Boolean) = submit {
+            if (network == n && blocked != isBlocked) {
+                blocked = isBlocked
+                reconnect()
+            }
+        }
         override fun onLost(n: Network) = submit {
             if (network == n) {
                 network = null
+                blocked = false
                 current = null
                 reconnect()
             }
@@ -128,28 +167,50 @@ class ReceiverService : Service() {
             setReceiving(false)
             return START_NOT_STICKY
         }
-        val state = if (registered) status() else "Waiting for Wi-Fi"
-        startForeground(1,notice(state),ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        if (!registered) {
-            publish(state)
+        if (registered) return START_STICKY
+        val state = ReceiverState(Phase.WAITING)
+        try {
+            startForeground(1,notice(state.title),ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            receiver.update(state)
             val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
             cm.registerNetworkCallback(request,callback)
             registered = true
+        } catch (e: RuntimeException) {
+            android.util.Log.w("WinIsland","Receiver unavailable",e)
+            receiver.update(ReceiverState(Phase.FAILED))
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
         return START_STICKY
     }
 
-    // Persist the complete pin before issuing upload tokens. The receiver runs this off the UI thread.
-    @SuppressLint("ApplySharedPref")
     private fun reconnect() {
         val serial = ++generation
         endpoint?.close()
         endpoint = null
         val link = current
         if (!alive) return
-        if (link == null) { publish("Waiting for Wi-Fi"); return }
-        val server = Endpoint(this,link,{ pin }, { info ->
+        if (link == null) { publish(Phase.WAITING, serial); return }
+        if (blocked) { publish(Phase.BLOCKED, serial); return }
+        publish(Phase.STARTING, serial)
+        try {
+            val server = createEndpoint(link, serial)
+            endpoint = server
+            val name = server.start()
+            if (!alive) { server.close(); return }
+            settings.edit().putString("alias",name).apply()
+            publish(Phase.READY, serial)
+        } catch (e: Exception) {
+            android.util.Log.w("WinIsland","Could not start receiver",e)
+            retry(serial)
+        }
+    }
+
+    // Persist the complete pin before issuing upload tokens. This runs off the UI thread.
+    @SuppressLint("ApplySharedPref")
+    private fun createEndpoint(link: WifiLink, serial: Int): Endpoint {
+        return Endpoint(this,link,{ pin }, { info ->
             val fp = org.json.JSONObject(info).getString("fingerprint")
             settings.edit().putString("phone",fp).apply()
             Protocol(info, { peer, alias ->
@@ -164,26 +225,16 @@ class ReceiverService : Service() {
                 runCatching { storage.getAllocatableBytes(storage.getUuidForPath(volume)) }
                     .getOrElse { StatFs(volume.absolutePath).availableBytes }
             },
-                { item, body, cancelled -> save(item,body) { cancelled() || !alive || serial != generation } })
+                { item, body, cancelled -> save(item,body,serial) { cancelled() || !alive || serial != generation } })
         }) { submit { if (serial == generation) retry(serial) } }
-        try {
-            endpoint = server
-            val name = server.start()
-            if (!alive) { server.close(); return }
-            settings.edit().putString("alias",name).apply()
-            publish("Ready")
-        } catch (e: Exception) {
-            android.util.Log.w("WinIsland","Could not start receiver",e)
-            retry(serial)
-        }
     }
 
     private fun retry(serial: Int) {
         endpoint?.close()
         endpoint = null
         if (!alive) return
-        publish("Reconnecting")
-        control.schedule({ if (alive && generation == serial) reconnect() }, 15, TimeUnit.SECONDS)
+        publish(Phase.RECONNECTING, serial)
+        control.schedule({ if (alive && generation == serial) reconnect() }, 5, TimeUnit.SECONDS)
     }
 
     private fun openApp(): PendingIntent = PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java),
@@ -202,11 +253,14 @@ class ReceiverService : Service() {
             .apply { if (percent != null) setProgress(100,percent,false) }.build()
     }
 
-    private fun publish(state: String, percent: Int? = null) {
-        if (!alive) return
-        settings.edit().putString("state",state).apply()
-        if (notices.areNotificationsEnabled()) notices.notify(1, notice(state,percent))
-        if (percent == null) refreshTile()
+    private fun publish(phase: Phase, serial: Int, percent: Int? = null) {
+        main.post {
+            // Ignore callbacks from a paused service or a superseded Wi-Fi link.
+            if (!alive || serial != generation) return@post
+            val state = ReceiverState(phase, percent)
+            receiver.update(state)
+            if (notices.areNotificationsEnabled()) notices.notify(1, notice(state.title,percent))
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -221,7 +275,7 @@ class ReceiverService : Service() {
             .setAutoCancel(true).build())
     }
 
-    private fun save(item: Item, body: InputStream, cancelled: () -> Boolean) {
+    private fun save(item: Item, body: InputStream, serial: Int, cancelled: () -> Boolean) {
         val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"WinIsland:upload")
         lock.acquire(30 * 60 * 1000L)
         var partial: Uri? = null
@@ -243,7 +297,7 @@ class ReceiverService : Service() {
                     val now = SystemClock.elapsedRealtime()
                     if (now - last >= 500) {
                         val pct = (bytes * 100 / item.size).toInt()
-                        publish("Receiving  ·  $pct%",pct)
+                        publish(Phase.RECEIVING,serial,pct)
                         last = now
                     }
                 }
@@ -263,7 +317,7 @@ class ReceiverService : Service() {
         } finally {
             partial?.let { runCatching { contentResolver.delete(it,null,null) } }
             if (lock.isHeld) lock.release()
-            if (!cancelled()) publish("Ready")
+            publish(Phase.READY,serial)
         }
     }
 
@@ -273,7 +327,7 @@ class ReceiverService : Service() {
         control.execute { endpoint?.close() }
         control.shutdown()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        refreshTile()
+        if (receiver.state.phase != Phase.FAILED) receiver.update(ReceiverState(Phase.OFF))
         super.onDestroy()
     }
 }

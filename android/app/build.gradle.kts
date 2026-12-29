@@ -2,7 +2,7 @@ plugins {
     id("com.android.application") version "9.1.1"
 }
 
-val releaseVersion = "0.3.0"
+val releaseVersion = "0.3.1"
 val (major, minor, patch) = releaseVersion.split(".").map(String::toInt)
 require(major in 0..2099 && minor in 0..999 && patch in 0..999)
 

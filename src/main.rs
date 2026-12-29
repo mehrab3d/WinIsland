@@ -2247,6 +2247,21 @@ fn owns_message(window: HWND, msg: &MSG) -> bool {
 }
 
 fn main() {
+    // Reuse the running tray icon without changing its updater state.
+    if std::env::args().any(|arg| arg == "--preview-update") {
+        unsafe {
+            if !FindWindowW(CLASS, PCWSTR::null()).is_ok_and(Shell::preview_update) {
+                let _ = MessageBoxW(
+                    None,
+                    w!("Open WinIsland first, then try the notification preview again."),
+                    w!("WinIsland updates"),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     match run() {
         Ok(Some(installer)) => installer.open(),
         Ok(None) => {}

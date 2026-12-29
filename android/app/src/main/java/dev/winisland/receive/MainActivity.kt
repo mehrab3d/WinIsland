@@ -128,7 +128,7 @@ class MainActivity : ComponentActivity() {
                 tell("Could not download or verify the APK. Try again later.")
                 return@download
             }
-            if (status().startsWith("Receiving")) {
+            if (receiver.state.phase == Phase.RECEIVING) {
                 tell("Finish receiving files, then check for updates again.")
             } else if (!packageManager.canRequestPackageInstalls()) {
                 AlertDialog.Builder(this).setTitle("Allow this update")
@@ -155,12 +155,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var page: LinearLayout
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _,key ->
         if (key == "available") updateLabel()
-        if (key in setOf("enabled","state","pin","alias","time","pc")) {
-            page.removeCallbacks(update)
-            page.postDelayed(update,60)
-        }
+        if (key in setOf("pin","alias","time","pc")) refresh()
     }
     private val update = Runnable { render() }
+    private val refresh: () -> Unit = {
+        page.removeCallbacks(update)
+        page.postDelayed(update,60)
+    }
 
     @Suppress("DEPRECATION")
     override fun onCreate(b: Bundle?) {
@@ -181,7 +182,6 @@ class MainActivity : ComponentActivity() {
         outer.addView(page,FrameLayout.LayoutParams(maxWidth,-2,Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         scroll.addView(outer)
         setContentView(scroll)
-        if (enabled) setReceiving(true)
         render()
         Updates.schedule(this)
         if (intent.action == REVIEW && b == null) checkUpdates()
@@ -189,10 +189,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (enabled && !receiver.state.active) setReceiving(true)
+        receiver.observe(refresh)
         settings.registerOnSharedPreferenceChangeListener(listener)
         if (pin.isNotEmpty()) render() else updateLabel()
     }
     override fun onStop() {
+        receiver.remove(refresh)
         settings.unregisterOnSharedPreferenceChangeListener(listener)
         page.removeCallbacks(update)
         super.onStop()
@@ -318,20 +321,37 @@ class MainActivity : ComponentActivity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS),17)
     }
 
+    private val batteryAllowed get() = getSystemService(PowerManager::class.java)
+        .isIgnoringBatteryOptimizations(packageName)
+    private val restricted get() = getSystemService(ActivityManager::class.java).isBackgroundRestricted
+
+    // Incoming local Wi-Fi transfers cannot use cloud push to wake a sleeping phone.
+    @android.annotation.SuppressLint("BatteryLife")
+    private fun backgroundSettings() {
+        val app = Uri.parse("package:" + packageName)
+        val details = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,app)
+        val request = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,app)
+        runCatching { startActivity(if (restricted || batteryAllowed) details else request) }
+            .recoverCatching { startActivity(details) }
+            .onFailure { tell("In Android settings, open Apps → WinIsland → Battery.") }
+    }
+
     private fun home() = with(page) {
-        val state = status()
-        val active = enabled
-        val ready = active && (state == "Ready" || state.startsWith("Receiving"))
+        val state = receiver.state
+        val active = state.active
+        val ready = state.ready
         val name = settings.getString("alias","WinIsland")
         place(IslandMark(this@MainActivity,ready),10,118)
-        label(if (state == "Ready") "Ready to receive" else state,27,white,7,true,true)
+        label(if (state.phase == Phase.READY) "Ready to receive" else state.title,27,white,7,true,true)
         label(when {
             ready -> "Choose $name on your PC"
+            state.phase == Phase.FAILED -> "Tap Resume to try again"
+            state.phase == Phase.BLOCKED -> "Android has limited background access"
             active -> "Connect both devices to the same Wi-Fi"
             else -> "Your PC stays paired while receiving is off"
         },15,subtle,6,center = true)
         button(if (active) "Pause receiving" else "Resume receiving",21,!active) {
-            if (enabled) setReceiving(false) else startReceiver()
+            if (receiver.state.active) setReceiving(false) else startReceiver()
         }
         val last = settings.getString("last",null)
         if (last != null) card {
@@ -349,6 +369,21 @@ class MainActivity : ComponentActivity() {
             label(pin.take(16).chunked(4).joinToString(" "),14,subtle,3).typeface = Typeface.MONOSPACE
             label("SAVES TO",12,mint,19,true).letterSpacing = .1f
             label("Downloads / WinIsland",16,white,6)
+        }
+        val limited = restricted
+        val allowed = batteryAllowed
+        if (limited || !allowed || state.phase == Phase.BLOCKED) {
+            card {
+                label("Receive with the screen off",17,white,bold = true)
+                label(if (limited || allowed)
+                    "Open Battery in app settings and allow unrestricted background use if transfers stop when you leave WinIsland."
+                else
+                    "Android may pause Wi-Fi when your phone sleeps. Allowing background use can keep transfers working and may use more battery.",
+                    14,subtle,6)
+                button(if (limited || allowed) "Open app settings" else "Allow background use",12,true) {
+                    backgroundSettings()
+                }
+            }
         }
         val boot = Switch(this@MainActivity).apply {
             setText(R.string.resume_on_boot)

@@ -13,6 +13,7 @@ use windows::{
 };
 
 pub const TRAY: u32 = WM_APP + 1;
+const TRAY_ICON_ID: u32 = 1;
 pub const CHECK_SCREEN: u32 = WM_APP + 2;
 pub const REVEAL: u32 = WM_APP + 3;
 pub const OVERLAY_MOVED: u32 = WM_APP + 51;
@@ -442,7 +443,7 @@ impl Shell {
             let mut data = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: window,
-                uID: 1,
+                uID: TRAY_ICON_ID,
                 uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
                 uCallbackMessage: TRAY,
                 hIcon: icon,
@@ -604,11 +605,30 @@ impl Shell {
     }
 
     pub fn update_notice(&self, tag: &str) -> bool {
-        let mut data = self.data;
-        data.uFlags = NIF_INFO;
-        data.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
-        let title = format!("WinIsland {tag} is available");
-        let body = "Click to review the update and download it from GitHub.";
+        Self::notify_update(
+            self.data.hWnd,
+            &format!("WinIsland {tag} is available"),
+            "Click to review the update and download it from GitHub.",
+        )
+    }
+
+    pub fn preview_update(window: HWND) -> bool {
+        Self::notify_update(
+            window,
+            "WinIsland update available (test)",
+            "This is a preview. Click to check for real updates.",
+        )
+    }
+
+    fn notify_update(window: HWND, title: &str, body: &str) -> bool {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: window,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+            ..Default::default()
+        };
         for (dst, src) in data.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
             *dst = src;
         }
