@@ -1,0 +1,12 @@
+/target/
+*.exe
+*.pdb
+__pycache__/
+*.pyc
+*.log
+*.pfx
+*.pem
+*.key
+.env
+.env.*
+settings.json

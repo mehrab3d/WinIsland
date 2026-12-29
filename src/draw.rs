@@ -1,0 +1,1933 @@
+use crate::{
+    accent::blend,
+    eyes::Eyes,
+    idle::{Position, Shape},
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::{
+            Direct2D::{Common::*, *},
+            DirectWrite::*,
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::*,
+        },
+        UI::WindowsAndMessaging::*,
+    },
+    core::{Error, Result, w},
+};
+use windows_numerics::Vector2;
+mod shadow;
+use crate::{
+    transition::{Layout, MAX_HEIGHT, Panel, Scene},
+    view::{self, Action, HEADER_HEIGHT, ITEM_HEIGHT, Indicator, Line, ROW_HEIGHT},
+};
+
+pub fn work_area() -> RECT {
+    let mut area = RECT::default();
+    unsafe {
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut area).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_err()
+        {
+            area.right = GetSystemMetrics(SM_CXSCREEN);
+            area.bottom = GetSystemMetrics(SM_CYSCREEN);
+        }
+    }
+    area
+}
+
+fn pt(x: f32, y: f32) -> Vector2 {
+    Vector2 { x, y }
+}
+fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+fn round(rect: D2D_RECT_F, r: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: r,
+        radiusY: r,
+    }
+}
+fn white(a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: 1.,
+        g: 1.,
+        b: 1.,
+        a,
+    }
+}
+
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bounds: RECT,
+    pixels: *mut u32,
+}
+
+impl Surface {
+    fn new(scale: f32, height: f32) -> Result<Self> {
+        Self::sized(
+            (420.0 * scale).ceil() as i32,
+            (height * scale).ceil() as i32,
+        )
+    }
+    fn sized(w: i32, h: i32) -> Result<Self> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: the top-down DIB is selected into our private DC until Drop.
+        unsafe {
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                let err = Error::from_thread();
+                let _ = DeleteObject(bitmap.into());
+                return Err(err);
+            }
+            let previous = SelectObject(dc, bitmap.into());
+            if previous.is_invalid() {
+                let err = Error::from_thread();
+                let _ = DeleteDC(dc);
+                let _ = DeleteObject(bitmap.into());
+                return Err(err);
+            }
+            Ok(Self {
+                dc,
+                bitmap,
+                previous,
+                bounds: RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                },
+                pixels: bits.cast(),
+            })
+        }
+    }
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+pub struct Painter {
+    pub top_inset: i32,
+    factory: ID2D1Factory,
+    target: ID2D1DCRenderTarget,
+    ink: ID2D1SolidColorBrush,
+    dash: ID2D1StrokeStyle,
+    text: IDWriteTextFormat,
+    small: IDWriteTextFormat,
+    surface: Surface,
+    pub scale: f32,
+    shadow: shadow::Shadow,
+    pub area: RECT,
+    pub scene: Scene,
+}
+
+impl Painter {
+    pub fn new(dpi: u32) -> Result<Self> {
+        let scale = dpi as f32 / 96.;
+        let surface = Surface::new(scale, 360.)?;
+        // SAFETY: All COM resources stay on the window thread. The DC and
+        // backing DIB outlive the bound target and cover its entire rect.
+        unsafe {
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let format = |size, weight| -> Result<IDWriteTextFormat> {
+                let f = write.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-US"),
+                )?;
+                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                Ok(f)
+            };
+            let text = format(13.26, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+            let small = format(12., DWRITE_FONT_WEIGHT(550))?;
+            let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi as f32,
+                dpiY: dpi as f32,
+                ..Default::default()
+            })?;
+            target.BindDC(surface.dc, &surface.bounds)?;
+            target.SetDpi(dpi as f32, dpi as f32);
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let ink = target.CreateSolidColorBrush(&white(1.), None)?;
+            let dash = factory.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                    ..Default::default()
+                },
+                Some(&[4.2, 4.0]),
+            )?;
+            Ok(Self {
+                top_inset: 0,
+                factory,
+                target,
+                ink,
+                dash,
+                text,
+                small,
+                surface,
+                scale,
+                shadow: shadow::Shadow::new(scale, 360.)?,
+                area: work_area(),
+                scene: Scene::default(),
+            })
+        }
+    }
+
+    fn outline(&self, s: Shape, x: f32) -> Result<ID2D1PathGeometry> {
+        let y = s.height;
+        let right = x + s.width;
+        let r = s.radius.min(y * 0.5);
+        let k = 0.5522848;
+        let detached = self.scene.view.floating || s.offset > 3.;
+        // Join both shoulders to the body in one path so there is no seam.
+        unsafe {
+            let path = self.factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            let curve = |point1, point2, point3| {
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1,
+                    point2,
+                    point3,
+                })
+            };
+            if detached {
+                sink.BeginFigure(pt(x + r, 0.), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(pt(right - r, 0.));
+                curve(
+                    pt(right - r * (1. - k), 0.),
+                    pt(right, r * (1. - k)),
+                    pt(right, r),
+                );
+            } else {
+                sink.BeginFigure(pt(x - 10., 0.), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(pt(right + 10., 0.));
+                curve(
+                    pt(right + 10. * (1. - k), 0.),
+                    pt(right, 10. * (1. - k)),
+                    pt(right, 10.),
+                );
+            }
+            sink.AddLine(pt(right, y - r));
+            curve(
+                pt(right, y - r * (1. - k)),
+                pt(right - r * (1. - k), y),
+                pt(right - r, y),
+            );
+            sink.AddLine(pt(x + r, y));
+            curve(
+                pt(x + r * (1. - k), y),
+                pt(x, y - r * (1. - k)),
+                pt(x, y - r),
+            );
+            if detached {
+                sink.AddLine(pt(x, r));
+                curve(pt(x, r * (1. - k)), pt(x + r * (1. - k), 0.), pt(x + r, 0.));
+            } else {
+                sink.AddLine(pt(x, 10.));
+                curve(
+                    pt(x, 10. * (1. - k)),
+                    pt(x - 10. + 10. * k, 0.),
+                    pt(x - 10., 0.),
+                );
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            Ok(path)
+        }
+    }
+
+    fn label(
+        &self,
+        content: &str,
+        format: &IDWriteTextFormat,
+        area: D2D_RECT_F,
+        align: DWRITE_TEXT_ALIGNMENT,
+    ) -> Result<()> {
+        let mut utf16 = [0u16; 96];
+        let mut n = 0;
+        for unit in content.encode_utf16().take(utf16.len()) {
+            utf16[n] = unit;
+            n += 1;
+        }
+        unsafe {
+            format.SetTextAlignment(align)?;
+            self.target.DrawText(
+                &utf16[..n],
+                format,
+                &area,
+                &self.ink,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        Ok(())
+    }
+
+    fn expanded(&self, s: Shape, left: f32) -> Result<()> {
+        let (t, b) = (&self.target, &self.ink);
+        let accent = self.scene.displayed().accent;
+        for r in view::View::header(left, s.width) {
+            let gear = r.action == Action::Settings;
+            let bounds = rect(r.x, r.y, r.x + r.w, r.y + r.h);
+            let y = r.y + r.h * 0.5;
+            let x = r.x + r.w * 0.5;
+            let circle = |cx, cy, radius| D2D1_ELLIPSE {
+                point: pt(cx, cy),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe {
+                self.color(
+                    if gear { 0xffffff } else { accent },
+                    s.alpha * if gear { 0.1 } else { 0.15 },
+                );
+                t.FillRoundedRectangle(&round(bounds, 16.), b);
+                if gear {
+                    b.SetColor(&white(s.alpha));
+                    for radius in [2.4, 6.] {
+                        t.DrawEllipse(&circle(x, y, radius), b, 1.45, None);
+                    }
+                    for i in 0..8 {
+                        let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                        let radial = |d: f32| pt(x + cos * d, y + sin * d);
+                        t.DrawLine(radial(6.), radial(8.), b, 2.4, None);
+                    }
+                    continue;
+                }
+                let receive = r.action == Action::Receive;
+                let icon = if r.w < 85. {
+                    x
+                } else if receive {
+                    x - 27.
+                } else {
+                    x - 21.
+                };
+                self.color(accent, s.alpha);
+                let stroke = |ax, ay, bx, by| {
+                    t.DrawLine(pt(icon + ax, y + ay), pt(icon + bx, y + by), b, 1.6, None);
+                    for p in [
+                        circle(icon + ax, y + ay, 0.8),
+                        circle(icon + bx, y + by, 0.8),
+                    ] {
+                        t.FillEllipse(&p, b);
+                    }
+                };
+                if receive {
+                    stroke(0., -6.5, 0., 2.);
+                    stroke(-3.5, -1.5, 0., 2.);
+                    stroke(3.5, -1.5, 0., 2.);
+                    stroke(-6., 2.5, -6., 5.5);
+                    stroke(-6., 5.5, 6., 5.5);
+                    stroke(6., 5.5, 6., 2.5);
+                } else {
+                    t.DrawEllipse(&circle(icon, y + 1., 5.8), b, 1.5, None);
+                    stroke(-1.8, -7., 1.8, -7.);
+                    stroke(0., -6.5, 0., -5.);
+                    stroke(4.5, -3.5, 5.8, -4.8);
+                    stroke(0., 1., 2., -1.5);
+                }
+                if r.w >= 85. {
+                    self.label(
+                        if receive { "Receive" } else { "Timer" },
+                        &self.small,
+                        rect(r.x + 21., r.y, r.x + r.w - 1., r.y + r.h),
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn color(&self, rgb: u32, a: f32) {
+        unsafe {
+            self.ink.SetColor(&D2D1_COLOR_F {
+                r: (rgb >> 16) as f32 / 255.,
+                g: ((rgb >> 8) & 255) as f32 / 255.,
+                b: (rgb & 255) as f32 / 255.,
+                a,
+            });
+        }
+    }
+    // Draw on the button's center line. A triangle has more visual weight
+    // at its base, so shift its bounding box toward the point by one DIP.
+    fn transport(&self, bounds: D2D_RECT_F, action: Action, pause: bool) -> Result<()> {
+        let x = (bounds.left + bounds.right) * 0.5;
+        let y = (bounds.top + bounds.bottom) * 0.5;
+        unsafe {
+            if pause {
+                for dx in [-3.25, 3.25] {
+                    self.target.FillRoundedRectangle(
+                        &round(rect(x + dx - 1.75, y - 6., x + dx + 1.75, y + 6.), 1.1),
+                        &self.ink,
+                    );
+                }
+            } else {
+                let skip = matches!(action, Action::Previous | Action::Next);
+                let dir = if action == Action::Previous { -1. } else { 1. };
+                let map = |dx: f32, dy: f32| {
+                    pt(x + dir * (if skip { dx * 0.82 - 2. } else { dx }), y + dy)
+                };
+                let path = self.factory.CreatePathGeometry()?;
+                let sink = path.Open()?;
+                sink.BeginFigure(map(-4.5, -5.1), D2D1_FIGURE_BEGIN_FILLED);
+                let bend = |ax, ay, bx, by, cx, cy| {
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: map(ax, ay),
+                        point2: map(bx, by),
+                        point3: map(cx, cy),
+                    })
+                };
+                bend(-4.5, -6.3, -3.5, -6.8, -2.5, -6.2);
+                sink.AddLine(map(6.1, -1.1));
+                bend(7.1, -0.5, 7.1, 0.5, 6.1, 1.1);
+                sink.AddLine(map(-2.5, 6.2));
+                bend(-3.5, 6.8, -4.5, 6.3, -4.5, 5.1);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()?;
+                self.target.FillGeometry(&path, &self.ink, None);
+                if skip {
+                    let x = x + dir * 5.4;
+                    self.target.FillRoundedRectangle(
+                        &round(rect(x - 1.2, y - 6., x + 1.2, y + 6.), 1.),
+                        &self.ink,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+    fn line(&self, l: &Line, area: D2D_RECT_F, a: f32, preview: bool) -> Result<()> {
+        let x = area.left;
+        let y = (area.bottom + area.top) * 0.5;
+        let mut right = l.buttons_right(x, area.right - x);
+        for (title, action) in l.buttons.iter().rev() {
+            let title = title.as_ref();
+            let w = view::button_width(title, *action);
+            right -= w;
+            let bounds = rect(right, y - 15., right + w - 3., y + 15.);
+            let accept = matches!(
+                action,
+                Action::AcceptFiles
+                    | Action::CustomTimer
+                    | Action::ConfirmTimer
+                    | Action::EditMinutes
+            );
+            let a = if *action == Action::ConfirmTimer && l.timer_empty() {
+                a * 0.36
+            } else {
+                a
+            };
+            self.color(
+                if accept {
+                    self.scene.displayed().accent
+                } else {
+                    0xffffff
+                },
+                a * if accept { 0.24 } else { 0.13 },
+            );
+            unsafe {
+                self.target
+                    .FillRoundedRectangle(&round(bounds, 15.), &self.ink);
+            }
+            self.color(
+                if accept {
+                    self.scene.displayed().accent
+                } else {
+                    0xffffff
+                },
+                a,
+            );
+            if matches!(
+                action,
+                Action::Toggle | Action::Pause | Action::Next | Action::Previous
+            ) {
+                self.transport(bounds, *action, title == "Pause")?;
+            } else if matches!(action, Action::CustomTimer | Action::AdjustMinutes(_)) {
+                let cx = (bounds.left + bounds.right) * 0.5;
+                unsafe {
+                    self.target.FillRoundedRectangle(
+                        &round(rect(cx - 6., y - 1., cx + 6., y + 1.), 1.),
+                        &self.ink,
+                    );
+                    if *action != Action::AdjustMinutes(-1) {
+                        self.target.FillRoundedRectangle(
+                            &round(rect(cx - 1., y - 6., cx + 1., y + 6.), 1.),
+                            &self.ink,
+                        );
+                    }
+                }
+            } else if *action == Action::ToggleTray {
+                // Rotate around the button center, including on reversal.
+                let angle = self.scene.disclosure() * std::f32::consts::PI;
+                let (sin, cos) = angle.sin_cos();
+                let cx = (bounds.left + bounds.right) * 0.5;
+                let p = |dx: f32, dy: f32| pt(cx + dx * cos - dy * sin, y + dy * cos + dx * sin);
+                unsafe {
+                    self.target
+                        .DrawLine(p(-5., -2.5), p(0., 2.5), &self.ink, 1.8, None);
+                    self.target
+                        .DrawLine(p(0., 2.5), p(5., -2.5), &self.ink, 1.8, None);
+                }
+            } else {
+                self.label(title, &self.small, bounds, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            }
+        }
+        let mut left = x + 16.;
+        if self.scene.displayed().equalizer.is_some() && l.song() {
+            self.color(self.scene.displayed().accent, a);
+            for (i, m) in self.scene.equalizer_bars().into_iter().enumerate() {
+                let dx = left + 5. * i as f32;
+                unsafe {
+                    self.target.FillRoundedRectangle(
+                        &round(rect(dx, y - m, dx + 3., y + m), 1.5),
+                        &self.ink,
+                    );
+                }
+            }
+            left += 22.;
+        }
+        if preview
+            && let Some(data) = &self.scene.displayed().preview
+            && let Some((w, h, flip, head, bpp)) = crate::transfer::image_info(data)
+        {
+            let stride = (w * bpp).next_multiple_of(4);
+            for j in 0..20 {
+                for i in 0..24 {
+                    let row = j * h / 20;
+                    let row = if flip { h - 1 - row } else { row };
+                    let k = head + stride * row + (i * w / 24) * bpp;
+                    self.color(
+                        u32::from_le_bytes([data[k], data[k + 1], data[k + 2], 0]),
+                        a,
+                    );
+                    let (dx, dy) = (left + i as f32 * 2., y - 20. + j as f32 * 2.);
+                    unsafe {
+                        self.target
+                            .FillRectangle(&rect(dx, dy, dx + 2., dy + 2.), &self.ink);
+                    }
+                }
+            }
+            left += 60.;
+        }
+        if right <= left + 8. {
+            return Ok(());
+        }
+        let max = ((right - left - 5.) / 7.5).max(1.) as usize;
+        let file = matches!(l.primary, Action::File(_));
+        if file && l.sub.is_empty() {
+            self.color(l.tint, a);
+            return self.label(
+                &view::item_name(&l.label, max),
+                &self.small,
+                rect(left, area.top, right - 4., area.bottom),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            );
+        }
+        self.color(l.tint, a);
+        self.label(
+            &view::short(&l.label, max),
+            &self.text,
+            rect(
+                left,
+                area.top,
+                right - 4.,
+                if l.sub.is_empty() {
+                    area.bottom
+                } else {
+                    y + 2.
+                },
+            ),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        if !l.sub.is_empty() {
+            self.color(0xaebac4, a);
+            self.label(
+                &if file {
+                    view::item_name(&l.sub, max)
+                } else {
+                    view::short(&l.sub, max)
+                },
+                &self.small,
+                rect(
+                    left,
+                    y - 2.,
+                    right - 4.,
+                    if l.receiving() && l.progress.is_some() {
+                        area.bottom - 7.
+                    } else {
+                        area.bottom
+                    },
+                ),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+        }
+        if let Some(p) = l.progress {
+            let p = p.clamp(0., 1.);
+            let bx0 = area.left + 16.;
+            let bx1 = (area.right - 16.).max(bx0 + 1.);
+            let by1 = area.bottom - 3.;
+            let by0 = by1 - 3.;
+            self.color(0x35393e, a);
+            unsafe {
+                self.target
+                    .FillRoundedRectangle(&round(rect(bx0, by0, bx1, by1), 1.5), &self.ink);
+            }
+            if p > 0. {
+                self.color(self.scene.displayed().accent, a);
+                unsafe {
+                    self.target.FillRoundedRectangle(
+                        &round(rect(bx0, by0, bx0 + (bx1 - bx0) * p, by1), 1.5),
+                        &self.ink,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+    fn indicator(&self, kind: Indicator, x: f32, y: f32, a: f32) {
+        let (t, b) = (&self.target, &self.ink);
+        let dot = |dx: f32, dy: f32| pt(x + dx, y + dy);
+        self.color(
+            if kind == Indicator::Brightness {
+                0xffbc62
+            } else {
+                self.scene.displayed().accent
+            },
+            a,
+        );
+        unsafe {
+            let stroke = |p, q| t.DrawLine(p, q, b, 1.65, None);
+            if kind == Indicator::Brightness {
+                t.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: dot(0., 0.),
+                        radiusX: 4.5,
+                        radiusY: 4.5,
+                    },
+                    b,
+                    1.6,
+                    None,
+                );
+                for i in 0..8 {
+                    let (s, c) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                    stroke(dot(6.6 * c, 6.6 * s), dot(9.3 * c, 9.3 * s));
+                }
+            } else {
+                let outline = [
+                    (-8., -3.),
+                    (-5., -3.),
+                    (-1., -6.5),
+                    (-1., 6.5),
+                    (-5., 3.),
+                    (-8., 3.),
+                    (-8., -3.),
+                ];
+                for pair in outline.windows(2) {
+                    stroke(dot(pair[0].0, pair[0].1), dot(pair[1].0, pair[1].1));
+                }
+                if kind == Indicator::Muted {
+                    stroke(dot(2.5, -2.75), dot(8., 2.75));
+                    stroke(dot(2.5, 2.75), dot(8., -2.75));
+                } else {
+                    for r in [5., 9.] {
+                        let arc = |i: f32| {
+                            let (s, c) = (i * 0.18).sin_cos();
+                            dot(-1. + r * c, r * s)
+                        };
+                        for i in -4..4 {
+                            stroke(arc(i as f32), arc((i + 1) as f32));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn meter(&self, layout: Layout, a: f32) {
+        let y = layout.shell.height * 0.5;
+        let x = layout.left + 47.;
+        let len = (layout.shell.width - 64.).max(1.);
+        let warmth = self.scene.warmth();
+        let tint = blend(self.scene.displayed().accent, 0xffbc62, warmth);
+        for (amount, color) in [(1., 0x35393e), (self.scene.level(), tint)] {
+            if amount > 0. {
+                self.color(color, a);
+                unsafe {
+                    self.target.FillRoundedRectangle(
+                        &round(rect(x, y - 3.5, x + len * amount, y + 3.5), 3.5),
+                        &self.ink,
+                    );
+                }
+            }
+        }
+    }
+    fn tray_icon(&self, cx: f32, cy: f32, rgb: u32, cutout_rgb: u32, a: f32) {
+        self.color(rgb, a);
+        unsafe {
+            let t = &self.target;
+            let b = &self.ink;
+            let outline = [
+                pt(cx - 8.5, cy + 1.0),
+                pt(cx - 5.8, cy - 5.2),
+                pt(cx + 5.8, cy - 5.2),
+                pt(cx + 8.5, cy + 1.0),
+            ];
+            for pair in outline.windows(2) {
+                t.DrawLine(pair[0], pair[1], b, 1.7, None);
+            }
+            t.FillRoundedRectangle(&round(rect(cx - 8.8, cy + 0.5, cx + 8.8, cy + 7.2), 2.2), b);
+            // Cut a clean rounded notch at the top center of the tray front.
+            self.color(cutout_rgb, a);
+            t.FillRoundedRectangle(&round(rect(cx - 3.3, cy - 1.2, cx + 3.3, cy + 3.0), 1.8), b);
+        }
+    }
+    fn wave_icon(&self, cx: f32, cy: f32, rgb: u32, a: f32) {
+        self.color(rgb, a);
+        unsafe {
+            let t = &self.target;
+            let b = &self.ink;
+            let cy = cy + 1.5;
+            for r in [9.5_f32, 6.4, 3.4] {
+                let start = -225.0_f32.to_radians();
+                let end = 45.0_f32.to_radians();
+                let steps = 16;
+                for i in 0..steps {
+                    let a0 = start + (end - start) * (i as f32 / steps as f32);
+                    let a1 = start + (end - start) * ((i + 1) as f32 / steps as f32);
+                    let (s0, c0) = a0.sin_cos();
+                    let (s1, c1) = a1.sin_cos();
+                    t.DrawLine(
+                        pt(cx + r * c0, cy + r * s0),
+                        pt(cx + r * c1, cy + r * s1),
+                        b,
+                        1.45,
+                        None,
+                    );
+                }
+            }
+            t.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(cx, cy),
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                },
+                b,
+            );
+            if let Ok(path) = self.factory.CreatePathGeometry()
+                && let Ok(sink) = path.Open()
+            {
+                sink.BeginFigure(pt(cx, cy + 2.4), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(pt(cx + 3.1, cy + 7.2));
+                sink.AddLine(pt(cx - 3.1, cy + 7.2));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    t.FillGeometry(&path, b, None);
+                }
+            }
+        }
+    }
+    fn split_drop(&self, layout: Layout, zone: crate::transfer::DropZone, a: f32) -> Result<()> {
+        let (left, w, h, dy) = (
+            layout.left,
+            layout.shell.width,
+            layout.shell.height,
+            layout.dy,
+        );
+        let pad = 12.;
+        let gap = 10.;
+        let half = ((w - pad * 2. - gap) * 0.5).max(40.);
+        let top = dy + pad;
+        let bottom = dy + h - pad;
+        let boxes = [
+            (
+                rect(left + pad, top, left + pad + half, bottom),
+                "Files Tray",
+                zone == crate::transfer::DropZone::Tray,
+                true,
+            ),
+            (
+                rect(left + pad + half + gap, top, left + w - pad, bottom),
+                "LocalSend",
+                zone == crate::transfer::DropZone::Send,
+                false,
+            ),
+        ];
+        let accent = self.scene.displayed().accent;
+        let surface = blend(0x0d0e12, accent, 0.12);
+        for (b, text, active, is_tray) in boxes {
+            let rr = round(b, 20.);
+            let (icon_rgb, text_rgb, cutout_rgb) = if active {
+                self.color(0x04070d, a * 0.96);
+                unsafe {
+                    self.target.FillRoundedRectangle(&rr, &self.ink);
+                }
+                self.color(accent, a * 0.90);
+                unsafe {
+                    self.target
+                        .DrawRoundedRectangle(&rr, &self.ink, 2.0, &self.dash);
+                }
+                (accent, accent, 0x04070d)
+            } else {
+                self.color(surface, a);
+                unsafe {
+                    self.target.FillRoundedRectangle(&rr, &self.ink);
+                }
+                self.color(accent, a * 0.20);
+                unsafe {
+                    self.target.DrawRoundedRectangle(&rr, &self.ink, 1.0, None);
+                }
+                (blend(surface, accent, 0.8), 0xdce6f2, surface)
+            };
+            let ix = b.left + 29.;
+            let card_height = b.bottom - b.top;
+            let iy = b.top + (card_height * 0.5).min(31.);
+            let icon_alpha = a * ((card_height - 16.) / 12.).clamp(0., 1.);
+            if is_tray {
+                self.tray_icon(ix, iy, icon_rgb, cutout_rgb, icon_alpha);
+            } else {
+                self.wave_icon(ix, iy, icon_rgb, icon_alpha);
+            }
+            if card_height <= 72. {
+                continue;
+            }
+            self.color(text_rgb, a * ((card_height - 72.) / 12.).min(1.));
+            self.label(
+                text,
+                &self.text,
+                rect(b.left + 19., b.top + 48., b.right - 12., b.bottom - 12.),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+        }
+        Ok(())
+    }
+    fn live(&self, layout: Layout, eyes: &Eyes) -> Result<()> {
+        let scene = &self.scene;
+        let v = scene.displayed();
+        let mut s = layout.shell;
+        let (left, w, h, dy) = (layout.left, s.width, s.height, layout.dy);
+        s.alpha = scene.content_opacity(s);
+        let a = s.alpha * scene.alpha();
+        if v.drop_target && v.split_drop {
+            self.split_drop(layout, v.drop_zone, a)?;
+            return Ok(());
+        }
+        if let Some((kind, _)) = v.level {
+            self.meter(layout, s.alpha * scene.bar_alpha());
+            self.indicator(kind, left + 25., h * 0.5 + dy, a);
+        } else if let Some((_, _, l)) = &v.card {
+            let c = layout.card;
+            let clear = layout.card_reveal();
+            if clear > 0. && c.alpha > 0. {
+                self.line(
+                    l,
+                    rect(c.x, c.y + dy, c.x + c.w, c.y + c.h + dy),
+                    a * c.alpha * clear,
+                    true,
+                )?;
+            }
+            let (a, dy) = if scene.shared_card() {
+                (s.alpha, 0.)
+            } else {
+                (a, dy)
+            };
+            self.color(v.accent, a);
+            self.label(
+                "WinIsland",
+                &self.text,
+                rect(left, dy, left + w, h + dy),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+        } else if s.open && !v.drop_target {
+            self.expanded(s, left)?;
+            for (i, l) in v.lines.iter().enumerate() {
+                let y = HEADER_HEIGHT - 2. + i as f32 * ROW_HEIGHT + dy;
+                let reveal = ((h - y - 30.) / 12.).clamp(0., 1.);
+                if reveal <= 0. {
+                    break;
+                }
+                self.color(0xffffff, 0.13 * a * reveal);
+                unsafe {
+                    self.target.DrawLine(
+                        pt(left + 16., y),
+                        pt(left + w - 16., y),
+                        &self.ink,
+                        0.8,
+                        None,
+                    );
+                }
+                self.line(
+                    l,
+                    rect(left, y, left + w, y + ROW_HEIGHT),
+                    a * reveal,
+                    false,
+                )?;
+            }
+            for (i, l) in v.list.rows.iter().enumerate() {
+                let y = v.item_y(i, dy);
+                let reveal = ((h - y - ITEM_HEIGHT + 8.) / 9.).clamp(0., 1.) * scene.disclosure();
+                if reveal <= 0. {
+                    break;
+                }
+                self.color(0xffffff, 0.10 * a * reveal);
+                unsafe {
+                    self.target.DrawLine(
+                        pt(left + 16., y),
+                        pt(left + w - 16., y),
+                        &self.ink,
+                        0.8,
+                        None,
+                    );
+                }
+                self.line(
+                    l,
+                    rect(left, y, left + w, y + ITEM_HEIGHT),
+                    a * reveal,
+                    false,
+                )?;
+            }
+            if v.list.menu.expanded && v.list.max_first() > 0 {
+                let top = v.base_height() - ROW_HEIGHT;
+                let span = (h - top - 12.).max(0.);
+                let unit = span / v.list.total as f32;
+                let y = top + unit * v.list.menu.first as f32;
+                let x = left + w - 7.;
+                self.color(0xffffff, 0.34 * a * scene.disclosure());
+                unsafe {
+                    self.target.FillRoundedRectangle(
+                        &round(
+                            rect(x, y, x + 2., y + unit * (v.list.rows.len() + 1) as f32),
+                            1.,
+                        ),
+                        &self.ink,
+                    );
+                }
+            }
+        } else if let Some(l) = v.lines.first() {
+            let (a, dy) = if scene.shared_body() {
+                (s.alpha, 0.)
+            } else {
+                (a, dy)
+            };
+            self.line(l, rect(left, dy, left + w, h + dy), a, false)?;
+        } else if a > 0. && v.shows_eyes(s.open) {
+            eyes.draw(
+                &self.target,
+                pt(left + w * 0.5, h * 0.5),
+                0.36 * (h / 38.).min(1.),
+                a,
+            )?;
+        }
+        if let Some(l) = &v.bubble {
+            let p = layout.bubble;
+            let (a, dy) = if scene.shared_bubble() {
+                (s.alpha, 0.)
+            } else {
+                (a, dy)
+            };
+            let appear = layout.bubble_reveal();
+            if appear > 0. {
+                self.color(l.tint, a * p.alpha * appear);
+                self.label(
+                    &l.label,
+                    &self.small,
+                    rect(p.x, p.y + dy, p.x + p.w, p.y + p.h + dy),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                )?;
+            }
+        }
+        if !scene.exiting()
+            && let Some(index) = scene.view.focus
+            && let Some(r) = scene.view.regions(layout).get(index)
+            && (r.y + r.h <= h + 2. || v.card.is_some())
+        {
+            self.color(v.accent, a);
+            unsafe {
+                self.target.DrawRoundedRectangle(
+                    &round(rect(r.x, r.y, r.x + r.w, r.y + r.h), 14.),
+                    &self.ink,
+                    1.,
+                    None,
+                );
+            }
+        }
+        Ok(())
+    }
+    fn panel(&self, p: Panel, radius: f32) {
+        if p.alpha <= 0. {
+            return;
+        }
+        self.color(0, p.alpha);
+        unsafe {
+            self.target.FillRoundedRectangle(
+                &round(rect(p.x, p.y, p.x + p.w, p.y + p.h), radius),
+                &self.ink,
+            );
+        }
+    }
+    pub fn layout(&self, mut s: Shape) -> Layout {
+        s.width = s
+            .width
+            .min((self.area.right - self.area.left) as f32 / self.scale - 26.)
+            .clamp(48., 400.);
+        s.height = s.height.clamp(24., MAX_HEIGHT);
+        if self.scene.view.floating {
+            s.offset += 10.;
+        }
+        self.scene.layout(s)
+    }
+    #[cfg(test)]
+    fn paint(&self, s: Shape, eyes: &Eyes) -> Result<()> {
+        self.paint_layout(self.layout(s), eyes)
+    }
+    fn paint_layout(&self, layout: Layout, eyes: &Eyes) -> Result<()> {
+        let s = layout.shell;
+        let path = self.outline(layout.shell, layout.left)?;
+        unsafe {
+            self.target.BeginDraw();
+            self.target.Clear(Some(&D2D1_COLOR_F::default()));
+            self.panel(layout.card, 22.);
+            self.panel(layout.bubble, layout.bubble.w * 0.5);
+            self.color(0, 1.);
+            self.target.FillGeometry(&path, &self.ink, None);
+            self.ink.SetColor(&white(0.14));
+            self.target.DrawGeometry(&path, &self.ink, 1., None);
+        }
+        let result = if self.scene.content_opacity(s) <= 0. {
+            Ok(())
+        } else {
+            self.live(layout, eyes)
+        };
+        unsafe {
+            self.target.EndDraw(None, None)?;
+        }
+        result
+    }
+    // Keep the smaller idle buffers until a tall tray actually needs more space.
+    fn ensure_height(&mut self, height: f32) -> Result<()> {
+        if (height * self.scale).ceil() as i32 > self.surface.bounds.bottom {
+            let next = Surface::new(self.scale, MAX_HEIGHT)?;
+            let shadow = shadow::Shadow::new(self.scale, MAX_HEIGHT)?;
+            unsafe {
+                self.target.BindDC(next.dc, &next.bounds)?;
+            }
+            self.surface = next;
+            self.shadow = shadow;
+        }
+        Ok(())
+    }
+    pub fn present(
+        &mut self,
+        window: HWND,
+        shadow_window: HWND,
+        shape: Shape,
+        eyes: &Eyes,
+        position: Position,
+        retreat: f32,
+    ) -> Result<()> {
+        let layout = self.layout(shape);
+        self.ensure_height(layout.height)?;
+        self.paint_layout(layout, eyes)?;
+        let shape = layout.shell;
+        let size = SIZE {
+            cx: (layout.width * self.scale).round() as _,
+            cy: (layout.height * self.scale).round() as _,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: ((1. - retreat) * 255.).round() as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            let area = self.area;
+            let top = area.top + self.top_inset + (shape.offset * self.scale).round() as i32;
+            let dst = POINT {
+                x: area.left + position.origin(area.right - area.left, size.cx, self.scale),
+                y: top - ((top + size.cy) as f32 * retreat).round() as i32,
+            };
+            self.shadow
+                .present(shadow_window, dst, size, layout, &blend)?;
+            UpdateLayeredWindow(
+                window,
+                None,
+                Some(&dst),
+                Some(&size),
+                Some(self.surface.dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{eyes::EyeStyle, idle, view::View};
+    fn pixels(p: &Painter) -> Vec<u32> {
+        unsafe {
+            let _ = GdiFlush();
+            let count = p.surface.bounds.right as usize * p.surface.bounds.bottom as usize;
+            std::slice::from_raw_parts(p.surface.pixels, count).to_vec()
+        }
+    }
+
+    #[test]
+    fn transport_icons_share_the_visual_center_at_each_dpi() -> Result<()> {
+        for dpi in [96, 120, 144, 192] {
+            let mut p = Painter::new(dpi)?;
+            for pause in [false, true] {
+                unsafe {
+                    p.target.BeginDraw();
+                    p.target.Clear(Some(&D2D1_COLOR_F::default()));
+                    p.color(0xffffff, 1.);
+                    p.transport(rect(1., 1., 31., 31.), Action::Toggle, pause)?;
+                    p.target.EndDraw(None, None)?;
+                }
+                let stride = p.surface.bounds.right as usize;
+                let data = pixels(&p);
+                let mut total = 0.;
+                let mut center = (0., 0.);
+                for (i, &pixel) in data.iter().enumerate() {
+                    let weight = (pixel >> 24) as f32 / 255.;
+                    total += weight;
+                    center.0 += weight * ((i % stride) as f32 + 0.5);
+                    center.1 += weight * ((i / stride) as f32 + 0.5);
+                }
+                assert!(total > 55. * p.scale * p.scale);
+                assert!((center.0 / total / p.scale - 16.).abs() < 1.);
+                assert!((center.1 / total / p.scale - 16.).abs() < 0.25);
+                if let Ok(root) = std::env::var("WINISLAND_CAPTURE_DIR") {
+                    let mut v = fixture(None, true, None);
+                    v.lines[0].label = "Evening light".into();
+                    v.lines[0].buttons[0].0 = if pause { "Pause".into() } else { "Play".into() };
+                    v.equalizer = Some(pause);
+                    p.scene.update(v, &idle::Motion::default(), false);
+                    let s = Shape {
+                        width: 212.,
+                        height: 43.,
+                        radius: 18.,
+                        offset: 0.,
+                        open: false,
+                        alpha: 1.,
+                    };
+                    p.paint(s, &Eyes::default())?;
+                    let w = p.surface.bounds.right;
+                    let h = p.surface.bounds.bottom;
+                    let data = pixels(&p);
+                    std::fs::write(format!("{root}/music-{pause}-{dpi}-{w}-{h}.bgra"), unsafe {
+                        std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4)
+                    })
+                    .unwrap();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_compact_frames_draw_eyes() -> Result<()> {
+        let p = Painter::new(120)?;
+        let a = Eyes::default();
+        let b = Eyes::new(EyeStyle::Eilik);
+        let mut m = idle::Motion::default();
+        let idle = m.step(0.);
+        p.paint(idle, &a)?;
+        let first = pixels(&p);
+        p.paint(idle, &b)?;
+        assert_ne!(first, pixels(&p));
+        for open in [true, false] {
+            m.set_open(open);
+            for frame in 0..100 {
+                let shape = m.step(1. / 60.);
+                if !open && !m.animating {
+                    break;
+                }
+                if frame % 5 == 0 || !m.animating {
+                    p.paint(shape, &a)?;
+                    let one = pixels(&p);
+                    p.paint(shape, &b)?;
+                    assert_eq!(one == pixels(&p), open || shape.alpha == 0.);
+                }
+                if !m.animating {
+                    break;
+                }
+            }
+            assert!(!m.animating);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rendered_pixels_have_clear_corners_and_an_opaque_body() -> Result<()> {
+        let eyes = Eyes::default();
+        for dpi in [96, 120, 144] {
+            let p = Painter::new(dpi)?;
+            for (width, height, radius, open) in [(208., 38., 18., false), (328., 60., 25., true)] {
+                p.paint(
+                    Shape {
+                        width,
+                        height,
+                        radius,
+                        offset: 0.,
+                        open,
+                        alpha: 1.,
+                    },
+                    &eyes,
+                )?;
+                unsafe {
+                    let _ = GdiFlush();
+                }
+                let stride = p.surface.bounds.right as usize;
+                let count = stride * p.surface.bounds.bottom as usize;
+                // SAFETY: the top-down 32-bit DIB is live and EndDraw has completed.
+                let pixels = unsafe { std::slice::from_raw_parts(p.surface.pixels, count) };
+                let px = |x: f32, y: f32| {
+                    pixels[(y * p.scale) as usize * stride + (x * p.scale) as usize]
+                };
+                assert_eq!(px(0., height - 1.), 0);
+                assert_eq!(px(11., height - 2.), 0);
+                assert_eq!(px(13., 12.) >> 24, 255);
+                assert_eq!(px(50., height + 2.), 0);
+                assert!(pixels.iter().filter(|pixel| **pixel & 255 > 150).count() > 40);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_cards_hide_eyes_and_leave_gaps() -> Result<()> {
+        let options = crate::prefs::Options::default();
+        let audio = crate::audio::Snapshot::default();
+        let mut p = Painter::new(120)?;
+        for alert in [
+            crate::view::Alert::Done,
+            crate::view::Alert::Volume(45, false),
+        ] {
+            let mut eyes = Eyes::default();
+            let view = View::build(view::Content {
+                audio: &audio,
+                timer: "",
+                paused: false,
+                tray: &[],
+                send_queue: &[],
+                share: None,
+                alert: Some(&alert),
+                drag: crate::transfer::DropZone::None,
+                open: false,
+                focus: None,
+                options: &options,
+            });
+            let size = view.size(false, &Default::default());
+            p.scene.update(view, &idle::Motion::default(), false);
+            let s = Shape {
+                width: size.0 as f32,
+                height: size.1 as f32,
+                radius: 18.,
+                alpha: 1.,
+                offset: 0.,
+                open: false,
+            };
+            p.paint(s, &eyes)?;
+            let a = pixels(&p);
+            let stride = p.surface.bounds.right as usize;
+            let test =
+                |x: f32, y: f32| a[(y * p.scale) as usize * stride + (x * p.scale) as usize] >> 24;
+            if p.scene.view.card.is_some() {
+                assert_eq!(test(150., 40.), 0);
+                assert_eq!(test(150., 55.), 255);
+            } else {
+                assert_eq!(test(238., 21.), 0);
+                assert_eq!(test(260., 21.), 255);
+            }
+            eyes.style = EyeStyle::Eilik;
+            p.paint(s, &eyes)?;
+            assert_eq!(a, pixels(&p));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_styles_render_a_visible_squish_and_reopen() -> Result<()> {
+        let shape = idle::Motion::default().step(0.);
+        for dpi in [96, 120, 144, 192] {
+            let p = Painter::new(dpi)?;
+            for style in [EyeStyle::Vector, EyeStyle::Eilik] {
+                let mut areas = Vec::new();
+                for ms in [0, 38, 92, 204, 264] {
+                    p.paint(shape, &Eyes::blink_frame(style, ms))?;
+                    capture(&p, &format!("blink-{style:?}-{dpi}-{ms}"));
+                    areas.push(pixels(&p).iter().filter(|px| **px & 255 > 60).count());
+                }
+                let [open, halfway, shut, rebound, settled] = areas[..] else {
+                    unreachable!()
+                };
+                assert!(shut > 0 && shut * 3 < open);
+                assert!(shut < halfway && halfway < open);
+                assert!(rebound > open);
+                assert_eq!(settled, open);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn idle_motion_changes_visible_pixels() -> Result<()> {
+        for dpi in [96, 120, 144, 192] {
+            let p = Painter::new(dpi)?;
+            let s = idle::Motion::default().step(0.);
+            for style in [EyeStyle::Vector, EyeStyle::Eilik] {
+                let mut face = Eyes::new(style);
+                p.paint(s, &face)?;
+                let initial = pixels(&p);
+                capture(&p, &format!("eyes-{style:?}-{dpi}"));
+                for width in [96., 280.] {
+                    let shape = Shape { width, ..s };
+                    p.paint(shape, &face)?;
+                    capture(&p, &format!("width-{style:?}-{width}-{dpi}"));
+                    let image = pixels(&p);
+                    let colored =
+                        |pixels: &[u32]| pixels.iter().filter(|px| **px & 255 > 60).count();
+                    assert_eq!(colored(&image), colored(&initial));
+                }
+                for _ in 0..125 {
+                    face.step(0.016);
+                }
+                p.paint(s, &face)?;
+                assert!(initial != pixels(&p));
+            }
+        }
+        Ok(())
+    }
+
+    fn capture(p: &Painter, name: &str) {
+        if let Ok(root) = std::env::var("WINISLAND_CAPTURE_DIR") {
+            let w = p.surface.bounds.right;
+            let h = p.surface.bounds.bottom;
+            let data = pixels(p);
+            std::fs::write(format!("{root}/{name}-{w}-{h}.bgra"), unsafe {
+                std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4)
+            })
+            .unwrap();
+        }
+    }
+
+    fn fixture(alert: Option<&view::Alert>, music: bool, mic: Option<bool>) -> View {
+        let audio = crate::audio::Snapshot {
+            mute: mic,
+            track: music.then(|| crate::audio::Track {
+                title: "Midnight Drive".into(),
+                playing: true,
+                toggle: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        View::build(view::Content {
+            audio: &audio,
+            timer: "",
+            paused: false,
+            tray: &[],
+            send_queue: &[],
+            share: None,
+            alert,
+            drag: crate::transfer::DropZone::None,
+            open: false,
+            focus: None,
+            options: &crate::prefs::Options::default(),
+        })
+    }
+    #[test]
+    fn same_size_swap_has_intermediate_frames_and_never_leaks_eyes() -> Result<()> {
+        use view::Alert::*;
+        let m = idle::Motion::default();
+        let s = Shape {
+            width: 224.,
+            height: 38.,
+            radius: 18.,
+            offset: 0.,
+            open: false,
+            alpha: 1.,
+        };
+        for dpi in [96, 120, 144] {
+            let mut p = Painter::new(dpi)?;
+            let mut eyes = Eyes::default();
+            p.scene
+                .update(fixture(Some(&Volume(60, false)), false, None), &m, false);
+            p.paint(s, &eyes)?;
+            let before = pixels(&p);
+            p.scene
+                .update(fixture(Some(&Brightness(60)), false, None), &m, true);
+            p.scene.step(0., &m);
+            p.paint(s, &eyes)?;
+            assert!(before == pixels(&p));
+            let mut midway = vec![];
+            for i in 0..25 {
+                p.scene.step(1. / 60., &m);
+                p.paint(s, &eyes)?;
+                let frame = pixels(&p);
+                if i == 4 {
+                    midway = frame.clone();
+                }
+                eyes.style = EyeStyle::Eilik;
+                p.paint(s, &eyes)?;
+                assert!(frame == pixels(&p));
+                eyes.style = EyeStyle::Vector;
+            }
+            assert!(midway != before && midway != pixels(&p));
+            assert!(!p.scene.animating);
+            p.scene.update(fixture(None, true, Some(false)), &m, false);
+            let l = p.layout(s);
+            assert_eq!(l.bubble.x - l.left - s.width, 10.);
+            assert_eq!(p.scene.view.regions(l).last().unwrap().x, l.bubble.x);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_motion_replay() -> Result<()> {
+        use std::io::Write;
+        use view::Alert::*;
+        let mut out = std::env::var_os("WINISLAND_MOTION_CAPTURE")
+            .map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
+        let eyes = Eyes::default();
+        let mut p = Painter::new(144)?;
+        let mut m = idle::Motion::default();
+        for frame in 0..366 {
+            let alert = match frame {
+                24..=66 => Some(Volume((32 + (frame - 24) / 3 * 3) as u8, false)),
+                67..=108 => Some(Brightness(28)),
+                109..=114 => Some(Volume(83, false)),
+                115..=117 => Some(Brightness(60)),
+                118..=144 => Some(Volume(70, false)),
+                145..=180 => Some(Caps(true)),
+                181..=226 => Some(Charger(true)),
+                227..=256 => Some(Done),
+                _ => None,
+            };
+            let v = fixture(
+                alert.as_ref(),
+                (257..293).contains(&frame),
+                (257..293).contains(&frame).then_some(false),
+            );
+            let target = v.size(false, &Default::default());
+            if m.compact != target {
+                m.compact = target;
+                m.wake();
+            }
+            p.scene.update(v, &m, true);
+            let shape = m.step(1. / 60.);
+            p.scene.step(1. / 60., &m);
+            let layout = p.layout(shape);
+            assert!(layout.width <= 420. && layout.height <= 360.);
+            if frame == 365 {
+                assert!(!p.scene.animating && !m.animating);
+            }
+            if let Some(out) = &mut out {
+                p.paint(shape, &eyes)?;
+                let data = pixels(&p);
+                let width = (layout.width * p.scale).round() as usize;
+                let height = (layout.height * p.scale).round() as usize;
+                let mut canvas = vec![0u32; 720 * 210];
+                if layout.bridge {
+                    super::shadow::bridge(
+                        &mut canvas,
+                        720,
+                        SIZE { cx: 720, cy: 210 },
+                        ((720 - width) / 2) as i32,
+                        p.scale,
+                        layout,
+                    );
+                }
+                for (y, row) in data
+                    .chunks_exact(p.surface.bounds.right as usize)
+                    .take(height)
+                    .enumerate()
+                {
+                    for (x, &pixel) in row.iter().take(width).enumerate() {
+                        let dest = &mut canvas[720 * y + (720 - width) / 2 + x];
+                        let a = pixel >> 24;
+                        let under = *dest >> 24;
+                        *dest = (pixel & 0xffffff) | ((a + under * (255 - a) / 255) << 24);
+                    }
+                }
+                // SAFETY: Win32 DIB storage is native little-endian BGRA.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        canvas.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(canvas.as_slice()),
+                    )
+                };
+                out.write_all(bytes).unwrap();
+            }
+        }
+        Ok(())
+    }
+
+    fn tray_fixture(n: usize, shown: bool, mixed: bool) -> View {
+        let items = [
+            "gooey-dynamic-island-codex-v3.zip",
+            "Project notes.pdf",
+            "Island mockup.png",
+            "Release checklist.txt",
+            "Workspace assets",
+            "Frame timing.csv",
+            "Test 7.png",
+            "Example 8.txt",
+            "Draft 9.zip",
+            "Plans 10.pdf",
+            "Item 11.png",
+            "Final 12.pdf",
+        ];
+        let tray: Vec<_> = items[..n]
+            .iter()
+            .map(|name| crate::transfer::Item::File(name.into()))
+            .collect();
+        let audio = crate::audio::Snapshot {
+            mute: mixed.then_some(false),
+            track: mixed.then(|| crate::audio::Track {
+                title: "Sample".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut v = View::build(view::Content {
+            audio: &audio,
+            timer: if mixed { "05:00" } else { "" },
+            paused: false,
+            tray: &tray,
+            send_queue: &[],
+            share: None,
+            alert: None,
+            drag: crate::transfer::DropZone::None,
+            open: true,
+            focus: None,
+            options: &crate::prefs::Options {
+                wifi_transfer: false,
+                ..crate::prefs::Options::default()
+            },
+        });
+        v.fit_tray(
+            &tray,
+            &mut view::TrayMenu {
+                expanded: shown,
+                first: 0,
+            },
+            750.,
+        );
+        v
+    }
+    #[test]
+    fn quick_actions_fit_and_draw_at_each_scale() -> Result<()> {
+        let eyes = Eyes::default();
+        for dpi in [96, 120, 144, 192] {
+            let mut p = Painter::new(dpi)?;
+            for width in [300, 380] {
+                for (name, picker) in [
+                    ("presets", view::TimerPicker::Presets),
+                    (
+                        "custom",
+                        view::TimerPicker::Custom {
+                            minutes: 999,
+                            replace: false,
+                        },
+                    ),
+                ] {
+                    let mut v = fixture(None, false, None);
+                    v.quick_actions(picker, false, &crate::prefs::Options::default(), None);
+                    let mut m = idle::Motion::default();
+                    m.reduced = true;
+                    m.set_open(true);
+                    m.expanded = v.size(
+                        true,
+                        &crate::prefs::Options {
+                            width,
+                            ..Default::default()
+                        },
+                    );
+                    p.scene.update(v, &m, true);
+                    let mut s = m.step(0.);
+                    for _ in 0..18 {
+                        s = m.step(1. / 60.);
+                        p.scene.step(1. / 60., &m);
+                    }
+                    assert_eq!(p.scene.content_opacity(s), 1.);
+                    let layout = p.layout(s);
+                    p.paint(s, &eyes)?;
+                    let stride = p.surface.bounds.right as usize;
+                    let image = pixels(&p);
+                    let regions = p.scene.view.regions(layout);
+                    capture(&p, &format!("{name}-{width}-{dpi}"));
+                    if name == "custom" {
+                        let first = regions[3];
+                        let last = regions[7];
+                        assert!(
+                            (first.x + last.x + last.w - 2. * layout.left - s.width).abs() < 0.1
+                        );
+                    }
+                    assert_eq!(regions.len(), 8);
+                    for (i, r) in regions.iter().enumerate() {
+                        assert!(r.x >= layout.left && r.x + r.w <= layout.left + s.width);
+                        assert!(r.y >= 0. && r.y + r.h <= s.height);
+                        assert!(
+                            !regions
+                                .iter()
+                                .enumerate()
+                                .any(|(j, other)| i != j
+                                    && other.has(r.x + r.w / 2., r.y + r.h / 2.))
+                        );
+                        let x = (r.x * p.scale) as usize;
+                        let right = ((r.x + r.w) * p.scale) as usize;
+                        let y = (r.y * p.scale) as usize;
+                        let bottom = ((r.y + r.h) * p.scale) as usize;
+                        assert!(
+                            (y..bottom).any(|row| image[row * stride + x..row * stride + right]
+                                .iter()
+                                .any(|px| px & 255 > 100)),
+                            "Missing {:?} at {dpi}",
+                            r.action
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn render_tray_at_multiple_scales() -> Result<()> {
+        let eyes = Eyes::default();
+        for dpi in [96, 120, 144] {
+            let mut p = Painter::new(dpi)?;
+            let mut m = idle::Motion::default();
+            m.reduced = true;
+            m.set_open(true);
+            for (n, shown, mixed) in [
+                (2, false, false),
+                (2, true, false),
+                (6, true, false),
+                (12, true, true),
+            ] {
+                let v = tray_fixture(n, shown, mixed);
+                m.expanded = v.size(true, &Default::default());
+                p.scene.update(v, &m, true);
+                // Reduced motion still fades in the content when other
+                // activities appear. Check the fully visible controls.
+                let mut s = m.step(0.);
+                for _ in 0..15 {
+                    s = m.step(1. / 60.);
+                    p.scene.step(1. / 60., &m);
+                }
+                assert_eq!(p.scene.alpha(), 1.);
+                let layout = p.layout(s);
+                assert_eq!(layout.height, s.height);
+                p.ensure_height(layout.height)?;
+                p.paint(s, &eyes)?;
+                let stride = p.surface.bounds.right as usize;
+                let image = pixels(&p);
+                let height = (s.height * p.scale).round() as usize;
+                let width = (layout.width * p.scale).round() as usize;
+                assert!(height <= p.surface.bounds.bottom as usize);
+                for r in p
+                    .scene
+                    .view
+                    .regions(layout)
+                    .iter()
+                    .filter(|r| r.action.is_tray())
+                {
+                    let x = (r.x * p.scale) as usize;
+                    let y = (r.y * p.scale) as usize;
+                    let end = ((r.x + r.w) * p.scale) as usize;
+                    let bottom = ((r.y + r.h) * p.scale) as usize;
+                    assert!(bottom <= height);
+                    assert!(
+                        (y..bottom).any(|row| image[row * stride + x..row * stride + end]
+                            .iter()
+                            .any(|px| px & 255 > 110)),
+                        "missing {:?} at {dpi} DPI with {n} items (expanded={shown})",
+                        r.action
+                    );
+                }
+                if dpi == 120
+                    && let Some(dir) = std::env::var_os("WINISLAND_TRAY_CAPTURE")
+                {
+                    let path = std::path::PathBuf::from(dir)
+                        .join(format!("tray-{n}-{shown}-{width}-{height}.bgra"));
+                    let mut bytes = Vec::new();
+                    for row in image.chunks_exact(stride).take(height) {
+                        for px in &row[..width] {
+                            bytes.extend_from_slice(&px.to_le_bytes());
+                        }
+                    }
+                    std::fs::write(path, bytes).unwrap();
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn opening_and_closing_tray_keeps_header_still() -> Result<()> {
+        use std::io::Write;
+        let mut out = std::env::var_os("WINISLAND_TRAY_MOTION")
+            .map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
+        let info = Eyes::default();
+        let mut p = Painter::new(120)?;
+        let mut m = idle::Motion::default();
+        m.set_open(true);
+        m.hover = true;
+        let mut header = None;
+        for (n, expanded, steps) in [
+            (2, false, 144),
+            (2, true, 72),
+            (2, false, 52),
+            (6, false, 30),
+            (6, true, 96),
+            (6, false, 66),
+        ] {
+            let v = tray_fixture(n, expanded, false);
+            m.expanded = v.size(true, &Default::default());
+            m.resize_list();
+            m.wake();
+            p.scene.update(v, &m, true);
+            for i in 0..steps {
+                let s = m.step(1. / 60.);
+                p.scene.step(1. / 60., &m);
+                if steps == 144 && i < 108 {
+                    continue;
+                }
+                assert_eq!(s.width, 338.);
+                assert!((107.9..=298.1).contains(&s.height));
+                p.paint(s, &info)?;
+                let data = pixels(&p);
+                let stride = p.surface.bounds.right as usize;
+                let top = &data[..stride * 70];
+                assert_eq!(header.get_or_insert_with(|| top.to_vec()).as_slice(), top);
+                if let Some(out) = &mut out {
+                    let width = (p.layout(s).width * p.scale).round() as usize;
+                    let height = (s.height * p.scale).round() as usize;
+                    let mut bytes = vec![0; 448 * 376 * 4];
+                    for (y, row) in data.chunks_exact(stride).take(height).enumerate() {
+                        for (x, pixel) in row[..width].iter().enumerate() {
+                            let start = (y * 448 + x) * 4;
+                            bytes[start..start + 4].copy_from_slice(&pixel.to_le_bytes());
+                        }
+                    }
+                    out.write_all(&bytes).unwrap();
+                }
+            }
+            assert_eq!(m.step(0.).height, m.expanded.1 as f32 + 2.);
+        }
+        Ok(())
+    }
+    #[test]
+    fn tray_reverses_without_replaying_the_header_or_shrinking_on_press() {
+        let mut m = idle::Motion::default();
+        let mut scene = Scene::default();
+        m.set_open(true);
+        m.hover = true;
+        let set = |m: &mut idle::Motion, scene: &mut Scene, open| {
+            let v = tray_fixture(6, open, false);
+            m.expanded = v.size(true, &Default::default());
+            m.resize_list();
+            m.wake();
+            scene.update(v, m, true);
+        };
+        set(&mut m, &mut scene, false);
+        for _ in 0..120 {
+            m.step(1. / 60.);
+            scene.step(1. / 60., &m);
+        }
+        set(&mut m, &mut scene, true);
+        for _ in 0..5 {
+            m.step(1. / 60.);
+            scene.step(1. / 60., &m);
+            assert_eq!(scene.alpha(), 1.);
+        }
+        let mid = m.step(0.);
+        assert!(mid.height > 108. && mid.height < 298.);
+        let angle = scene.disclosure();
+        assert!(angle > 0. && angle < 1.);
+        set(&mut m, &mut scene, false);
+        assert_eq!(mid, m.step(0.));
+        assert_eq!(scene.disclosure(), angle);
+        for _ in 0..120 {
+            m.step(1. / 60.);
+            scene.step(1. / 60., &m);
+        }
+        assert_eq!(m.step(0.).height, 108.);
+        set(&mut m, &mut scene, true);
+        for _ in 0..120 {
+            m.step(1. / 60.);
+            scene.step(1. / 60., &m);
+        }
+        let resting = m.step(0.);
+        assert_eq!(resting.height, 298.);
+        m.gesture.begin_tray(290.);
+        m.wake();
+        for _ in 0..60 {
+            assert_eq!(m.step(1. / 60.), resting);
+        }
+        assert!(!m.animating && !scene.animating);
+    }
+    #[test]
+    fn saved_phone_button_renders_during_drop_without_network_reply() -> Result<()> {
+        use crate::{localsend, prefs, transfer};
+        let options = prefs::Options {
+            favorite_peer: Some(prefs::SavedPeer {
+                alias: "Test phone".into(),
+                ip: "192.168.1.20".into(),
+                port: 53317,
+                https: true,
+                fingerprint: "A".repeat(64),
+            }),
+            ..Default::default()
+        };
+        let searching = localsend::ShareSnapshot {
+            state: localsend::ShareState::Discovering,
+            ..Default::default()
+        };
+        let items = [transfer::Item::File("notes.pdf".into())];
+        let view = |drag, open| {
+            View::build(view::Content {
+                audio: &crate::audio::Snapshot::default(),
+                timer: "",
+                paused: false,
+                tray: &[],
+                send_queue: if open { &items } else { &[] },
+                share: Some(&searching),
+                alert: None,
+                drag,
+                open,
+                focus: None,
+                options: &options,
+            })
+        };
+        let mut p = Painter::new(120)?;
+        let mut motion = idle::Motion::default();
+        let hover = view(transfer::DropZone::Send, false);
+        motion.compact = hover.size(false, &Default::default());
+        motion.wake();
+        p.scene.update(hover, &motion, true);
+        for _ in 0..60 {
+            motion.step(1. / 60.);
+            p.scene.step(1. / 60., &motion);
+        }
+        let menu = view(transfer::DropZone::None, true);
+        motion.set_open(true);
+        motion.expanded = menu.size(true, &Default::default());
+        p.scene.update(menu, &motion, true);
+        // Simulate 200 ms at 60 Hz with no response from the phone.
+        for _ in 0..12 {
+            motion.step(1. / 60.);
+            p.scene.step(1. / 60., &motion);
+        }
+        let shape = motion.step(0.);
+        let layout = p.layout(shape);
+        assert!(!p.scene.exiting() && p.scene.content_opacity(shape) * p.scene.alpha() > 0.95);
+        let button = p
+            .scene
+            .displayed()
+            .regions(layout)
+            .into_iter()
+            .find(|r| r.action == Action::SendToFavorite)
+            .unwrap();
+        assert!(button.y + button.h <= shape.height);
+        p.paint(shape, &Eyes::default())?;
+        let stride = p.surface.bounds.right as usize;
+        let image = pixels(&p);
+        let x = (button.x * p.scale) as usize;
+        let end = ((button.x + button.w) * p.scale) as usize;
+        let y = (button.y * p.scale) as usize;
+        let bottom = ((button.y + button.h) * p.scale) as usize;
+        assert!((y..bottom).any(|row| {
+            image[row * stride + x..row * stride + end]
+                .iter()
+                .any(|px| px & 255 > 110)
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn split_drop_cards_render_cleanly() -> Result<()> {
+        let mut p = Painter::new(120)?;
+        let options = crate::prefs::Options::default();
+        let eyes = Eyes::default();
+        for zone in [
+            crate::transfer::DropZone::Tray,
+            crate::transfer::DropZone::Send,
+        ] {
+            let v = View::build(view::Content {
+                audio: &crate::audio::Snapshot::default(),
+                timer: "",
+                paused: false,
+                tray: &[],
+                send_queue: &[],
+                share: None,
+                alert: None,
+                drag: zone,
+                open: false,
+                focus: None,
+                options: &options,
+            });
+            let (w, h) = v.size(false, &Default::default());
+            p.scene.update(v, &idle::Motion::default(), false);
+            let s = Shape {
+                width: w as f32,
+                height: h as f32,
+                radius: 24.,
+                alpha: 1.,
+                offset: 0.,
+                open: false,
+            };
+            p.paint(s, &eyes)?;
+        }
+        Ok(())
+    }
+}
