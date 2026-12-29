@@ -1,0 +1,396 @@
+package dev.winisland.receive
+
+import android.Manifest
+import android.app.*
+import android.content.*
+import android.content.pm.PackageManager
+import android.graphics.*
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
+import android.net.Uri
+import android.os.*
+import android.text.InputFilter
+import android.text.InputType
+import android.text.format.DateUtils
+import android.text.format.Formatter
+import android.view.*
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.*
+import kotlin.math.roundToInt
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+
+private val bg = Color.rgb(11,13,16)
+private val panel = Color.rgb(25,29,34)
+private val subtle = Color.rgb(165,174,185)
+private val mint = Color.rgb(149,233,208)
+private val white = Color.rgb(247,249,250)
+private fun Context.dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+
+// The island and its two eyes mirror the desktop overlay.
+private class IslandMark @JvmOverloads constructor(context: Context, val ready: Boolean = true) : View(context) {
+    private val brush = Paint(Paint.ANTI_ALIAS_FLAG)
+    override fun onDraw(canvas: Canvas) {
+        val s = minOf(width/310f,height/142f)
+        canvas.translate(width/2f,height/2f)
+        canvas.scale(s,s)
+        val accent = if (ready) mint else Color.rgb(146,159,178)
+        for (i in 3 downTo 1) {
+            brush.color = accent
+            brush.alpha = if (ready) 16 else 10
+            val x = 63f + i * 24f
+            val y = 27f + i * 13f
+            canvas.drawRoundRect(-x,-y,x,y,y,y,brush)
+        }
+        brush.color = accent
+        canvas.drawRoundRect(-67f,-29f,67f,29f,29f,29f,brush)
+        brush.color = bg
+        for (x in floatArrayOf(-17f,17f)) canvas.drawRoundRect(x-4.5f,-11f,x+4.5f,11f,6f,6f,brush)
+    }
+}
+
+class MainActivity : ComponentActivity() {
+    private val scanner = registerForActivityResult(ScanContract()) { result ->
+        val text = result.contents ?: return@registerForActivityResult
+        val fingerprint = pairingFingerprint(text)
+        if (fingerprint == null) {
+            tell("Scan the QR code shown by Pair phone on your PC.")
+        } else if (pin.isEmpty()) {
+            AlertDialog.Builder(this).setTitle("Pair with this PC?")
+                .setMessage("Check the code on your PC before allowing it to send files automatically.\n\n" +
+                    fingerprint.take(16).chunked(4).joinToString(" "))
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Pair and receive") { _, _ ->
+                    if (pin.isEmpty()) {
+                        settings.edit().putString("pin", fingerprint).apply()
+                        startReceiver()
+                    }
+                }.show()
+        }
+    }
+
+    private var checking = false
+    private var pendingRelease: Release? = null
+    private val allowInstall = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        val release = pendingRelease
+        pendingRelease = null
+        if (release != null && packageManager.canRequestPackageInstalls()) install(release)
+        else tell("To try again, tap Check for updates.")
+    }
+    private lateinit var checkButton: Button
+    private fun updateLabel() {
+        checkButton.text = when {
+            checking -> "Checking for updates…"
+            settings.contains("available") -> "Review update " + settings.getString("available", "")
+            else -> "Check for updates"
+        }
+        checkButton.isEnabled = !checking
+    }
+
+    private fun checkUpdates() {
+        if (checking) return
+        checking = true
+        updateLabel()
+        Updates.manual(this) { result ->
+            if (isFinishing || isDestroyed) return@manual
+            checking = false
+            updateLabel()
+            val release = result.getOrElse {
+                tell("Could not check GitHub. Check your connection and try again.")
+                return@manual
+            }
+            if (release == null) {
+                tell("WinIsland v" + installed.versionName + " is up to date.")
+                return@manual
+            }
+            val size = Formatter.formatShortFileSize(this, release.size)
+            AlertDialog.Builder(this).setTitle("WinIsland " + release.tag + " is available")
+                .setMessage("Download the verified update from GitHub ($size)? Your PC will stay paired. Android will ask you to confirm installation.")
+                .setNegativeButton("Later", null)
+                .setPositiveButton("Download") { _, _ -> install(release) }.show()
+        }
+    }
+
+    private fun install(release: Release) {
+        if (checking) return
+        checking = true
+        updateLabel()
+        checkButton.text = "Verifying update…"
+        tell("Downloading and verifying " + release.tag)
+        Updates.download(this, release) { result ->
+            if (isFinishing || isDestroyed) return@download
+            checking = false
+            updateLabel()
+            val installer = result.getOrElse {
+                tell("Could not download or verify the APK. Try again later.")
+                return@download
+            }
+            if (status().startsWith("Receiving")) {
+                tell("Finish receiving files, then check for updates again.")
+            } else if (!packageManager.canRequestPackageInstalls()) {
+                AlertDialog.Builder(this).setTitle("Allow this update")
+                    .setMessage("Allow WinIsland to install apps in Android settings, then come back to confirm the update. You can turn this permission off afterward.")
+                    .setNegativeButton("Later", null)
+                    .setPositiveButton("Settings") { _, _ ->
+                        pendingRelease = release
+                        runCatching {
+                            allowInstall.launch(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + packageName)))
+                        }.onFailure { tell("Open Android settings and allow installation from WinIsland.") }
+                    }.show()
+            } else {
+                runCatching { startActivity(installer) }.onFailure { tell("Android could not open the installer.") }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == REVIEW) checkUpdates()
+    }
+
+    private lateinit var page: LinearLayout
+    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _,key ->
+        if (key == "available") updateLabel()
+        if (key in setOf("enabled","state","pin","alias","time","pc")) {
+            page.removeCallbacks(update)
+            page.postDelayed(update,60)
+        }
+    }
+    private val update = Runnable { render() }
+
+    @Suppress("DEPRECATION")
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(bg)
+            if (Build.VERSION.SDK_INT >= 30) setOnApplyWindowInsetsListener { view, insets ->
+                val edges = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                view.setPadding(edges.left, edges.top, edges.right, edges.bottom)
+                insets
+            }
+        }
+        page = column().apply { setPadding(dp(24),dp(22),dp(24),dp(32)) }
+        val outer = FrameLayout(this)
+        val maxWidth = minOf(dp(540), resources.displayMetrics.widthPixels)
+        outer.addView(page,FrameLayout.LayoutParams(maxWidth,-2,Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        scroll.addView(outer)
+        setContentView(scroll)
+        if (enabled) setReceiving(true)
+        render()
+        Updates.schedule(this)
+        if (intent.action == REVIEW && b == null) checkUpdates()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        settings.registerOnSharedPreferenceChangeListener(listener)
+        if (pin.isNotEmpty()) render() else updateLabel()
+    }
+    override fun onStop() {
+        settings.unregisterOnSharedPreferenceChangeListener(listener)
+        page.removeCallbacks(update)
+        super.onStop()
+    }
+
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    private fun surface(color: Int, radius: Int = 20) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
+    }
+    private fun LinearLayout.place(v: View, gap: Int = 0, height: Int = -2) {
+        addView(v,LinearLayout.LayoutParams(-1,if (height < 0) height else dp(height)).apply { topMargin = dp(gap) })
+    }
+    private fun LinearLayout.label(value: String, size: Int, color: Int = white, gap: Int = 0,
+                                   bold: Boolean = false, center: Boolean = false) = TextView(this@MainActivity).also {
+        it.text = value
+        it.textSize = size.toFloat()
+        it.setTextColor(color)
+        it.typeface = Typeface.create(if (bold) "sans-serif-medium" else "sans-serif",Typeface.NORMAL)
+        if (center) it.gravity = Gravity.CENTER
+        it.setLineSpacing(0f,1.12f)
+        place(it,gap)
+    }
+    private fun LinearLayout.button(title: String, gap: Int = 12, primary: Boolean = false, action: () -> Unit): Button {
+        val button = Button(this@MainActivity).apply {
+            isAllCaps = false
+            text = title
+            textSize = 16f
+            setTextColor(if (primary) bg else white)
+            typeface = Typeface.create("sans-serif-medium",Typeface.NORMAL)
+            background = android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x305D8C85),surface(if(primary) mint else panel,16),null)
+            stateListAnimator = null
+            setOnClickListener { action() }
+        }
+        place(button,gap,54)
+        return button
+    }
+    private fun LinearLayout.card(gap: Int = 16, body: LinearLayout.() -> Unit) {
+        val box = column().apply {
+            background = surface(panel)
+            setPadding(dp(19),dp(16),dp(19),dp(16))
+            body()
+        }
+        place(box,gap)
+    }
+    private fun tell(msg: String) = Toast.makeText(this,msg,Toast.LENGTH_LONG).show()
+    private fun render() {
+        page.removeAllViews()
+        page.label("WinIsland",20,white,bold = true)
+        if (pin.isEmpty()) setup() else home()
+        with(page) {
+            label("WINISLAND  ·  v" + installed.versionName, 12, mint, 28, bold = true)
+            checkButton = button("Check for updates") { checkUpdates() }
+            updateLabel()
+            place(Switch(this@MainActivity).apply {
+                setText(R.string.automatic_updates)
+                setTextColor(white)
+                textSize = 16f
+                isChecked = automatic
+                setOnCheckedChangeListener { _, value ->
+                    settings.edit().putBoolean("autoUpdates", value).apply()
+                    Updates.schedule(this@MainActivity)
+                    if (value && Build.VERSION.SDK_INT >= 33 &&
+                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 18)
+                }
+            }, 4, 50)
+            label("Checks GitHub for new versions. You decide when to download and install.", 14, subtle, 3)
+        }
+    }
+
+    private fun setup() = with(page) {
+        place(IslandMark(this@MainActivity,true),12,104)
+        label("Pair your PC",30,gap = 18,bold = true,center = true)
+        label("Right-click WinIsland in the Windows system tray and choose Pair phone.",16,subtle,9,center = true)
+        button("Scan QR code",20,true) {
+            scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                .setPrompt("Scan the code on your PC").setBeepEnabled(false)
+                .setBarcodeImageEnabled(false).setOrientationLocked(false))
+        }
+        card(18) {
+            label("OR ENTER THE PC CODE",12,mint,bold = true).letterSpacing = .11f
+            val code = EditText(this@MainActivity).apply {
+                id = android.R.id.input
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                filters = arrayOf(InputFilter.AllCaps(),InputFilter.LengthFilter(23))
+                setSingleLine()
+                imeOptions = EditorInfo.IME_ACTION_DONE
+                typeface = Typeface.MONOSPACE
+                textSize = 19f
+                setTextColor(white)
+                setHintTextColor(Color.rgb(135,143,154))
+                hint = "AB12 CD34 EF56 7890"
+                contentDescription = "PC code"
+                setPadding(dp(12),0,dp(12),0)
+                background = surface(bg,12)
+                gravity = Gravity.CENTER
+            }
+            place(code,16,56)
+            fun connect() {
+                val value = code.text.toString().uppercase().replace(Regex("[\\s-]"),"")
+                if (!value.matches(Regex("[0-9A-F]{16}"))) {
+                    code.error = "Use all 16 characters from your PC"
+                    code.requestFocus()
+                    return
+                }
+                getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(code.windowToken,0)
+                settings.edit().putString("pin",value).apply()
+                startReceiver()
+            }
+            code.setOnEditorActionListener { _,action,_ ->
+                if (action == EditorInfo.IME_ACTION_DONE) { connect(); true } else false
+            }
+            button("Start receiving",14) { connect() }
+        }
+        label("Only this PC can send files. Both devices need to be on the same Wi-Fi.",14,subtle,21,center = true)
+    }
+
+    private fun startReceiver() {
+        setReceiving(true)
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS),17)
+    }
+
+    private fun home() = with(page) {
+        val state = status()
+        val active = enabled
+        val ready = active && (state == "Ready" || state.startsWith("Receiving"))
+        val name = settings.getString("alias","WinIsland")
+        place(IslandMark(this@MainActivity,ready),10,118)
+        label(if (state == "Ready") "Ready to receive" else state,27,white,7,true,true)
+        label(when {
+            ready -> "Choose $name on your PC"
+            active -> "Connect both devices to the same Wi-Fi"
+            else -> "Your PC stays paired while receiving is off"
+        },15,subtle,6,center = true)
+        button(if (active) "Pause receiving" else "Resume receiving",21,!active) {
+            if (enabled) setReceiving(false) else startReceiver()
+        }
+        val last = settings.getString("last",null)
+        if (last != null) card {
+            label("LAST RECEIVED",12,mint,bold = true).letterSpacing = .1f
+            label(last,17,white,7,true).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE }
+            val size = Formatter.formatShortFileSize(this@MainActivity,settings.getLong("size",0))
+            val whenText = DateUtils.getRelativeTimeSpanString(settings.getLong("time",0))
+            label("$size   ·   $whenText",14,subtle,4)
+            setOnClickListener { openFile() }
+        }
+        card {
+            val pc = settings.getString("pc",null)?.takeIf { it.isNotBlank() } ?: "Waiting for first transfer"
+            label("TRUSTED PC",12,mint,bold = true).letterSpacing = .1f
+            label(pc,17,white,7,true)
+            label(pin.take(16).chunked(4).joinToString(" "),14,subtle,3).typeface = Typeface.MONOSPACE
+            label("SAVES TO",12,mint,19,true).letterSpacing = .1f
+            label("Downloads / WinIsland",16,white,6)
+        }
+        val boot = Switch(this@MainActivity).apply {
+            setText(R.string.resume_on_boot)
+            setTextColor(white)
+            textSize = 16f
+            isChecked = settings.getBoolean("boot",false)
+            setOnCheckedChangeListener { _,v -> settings.edit().putBoolean("boot",v).apply() }
+        }
+        place(boot,12,50)
+        if (Build.VERSION.SDK_INT >= 33) {
+            button("Add Quick Settings tile",6) {
+                getSystemService(android.app.StatusBarManager::class.java).requestAddTileService(
+                    ComponentName(this@MainActivity,ReceiveTile::class.java),"WinIsland",
+                    Icon.createWithResource(this@MainActivity,R.drawable.ic_receive),mainExecutor
+                ) { result ->
+                    if (result == android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED)
+                        tell("WinIsland is already in Quick Settings")
+                }
+            }
+        } else label("Edit Quick Settings to add the WinIsland tile.",14,subtle,8)
+        label("Forget PC",15,subtle,7,center = true).apply {
+            minHeight = dp(50)
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity).setTitle("Forget this PC?")
+                    .setMessage("Receiving will stop. Files you already saved will stay on your phone.")
+                    .setNegativeButton("Cancel",null).setPositiveButton("Forget") { _,_ ->
+                        synchronized(settings) {
+                            setReceiving(false)
+                            settings.edit().remove("pin").remove("pc").apply()
+                        }
+                    }.show()
+            }
+        }
+    }
+
+    private fun openFile() {
+        val uri = Uri.parse(settings.getString("uri",""))
+        val action = Intent(Intent.ACTION_VIEW).setDataAndType(uri,settings.getString("mime","application/octet-stream"))
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        runCatching { startActivity(action) }.onFailure {
+            runCatching { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
+                .onFailure { tell("Look in Downloads / WinIsland") }
+        }
+    }
+}

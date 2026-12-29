@@ -1,0 +1,14 @@
+<resources>
+    <string name="resume_on_boot">Resume after restart</string>
+    <string name="automatic_updates">Check daily for updates</string>
+    <style name="Island" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B0D10</item>
+        <item name="android:colorAccent">#95E9D0</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:navigationBarColor">#0B0D10</item>
+        <item name="android:statusBarColor">#0B0D10</item>
+    </style>
+    <color name="base">#0B0D10</color>
+</resources>

@@ -18,6 +18,7 @@ pub const REVEAL: u32 = WM_APP + 3;
 pub const OVERLAY_MOVED: u32 = WM_APP + 51;
 pub const VISIBILITY: usize = 101;
 pub const CANCEL_SHARE: usize = 113;
+pub const PAIR_PHONE: usize = 116;
 pub const CHECK_UPDATES: usize = 114;
 pub const AUTO_UPDATES: usize = 115;
 pub const QUIT: usize = 111;
@@ -152,7 +153,7 @@ fn meter_bounds(r: RECT, area: RECT, scale: f32) -> bool {
 }
 
 const METER_CLASS: PCWSTR = w!("XamlExplorerHostIslandWindow");
-const MASK_PROPERTY: PCWSTR = w!("WinIsland.LocalSend.LevelMask.v1");
+const MASK_PROPERTY: PCWSTR = w!("WinIsland.Companion.LevelMask.v1");
 
 fn explorer_pid() -> u32 {
     let mut pid = 0;
@@ -673,6 +674,7 @@ pub fn menu(window: HWND, opts: &Options, sharing: bool, update_label: &str) -> 
             w!("Launch at login"),
             crate::prefs::login(),
         )?;
+        add(PAIR_PHONE, w!("Pair phone…"), false)?;
         add(SETTINGS, w!("Settings…"), false)?;
         divider()?;
         let label = windows::core::HSTRING::from(update_label);

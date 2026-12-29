@@ -1821,9 +1821,9 @@ mod tests {
         use crate::{localsend, prefs, transfer};
         let options = prefs::Options {
             favorite_peer: Some(prefs::SavedPeer {
-                alias: "Test phone".into(),
+                alias: "Island AAAAAA".into(),
                 ip: "192.168.1.20".into(),
-                port: 53317,
+                port: 53318,
                 https: true,
                 fingerprint: "A".repeat(64),
             }),

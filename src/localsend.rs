@@ -51,6 +51,8 @@ use winisland::localsend_proto::{
     PrepareUploadRequest, PrepareUploadResponse,
 };
 
+pub mod identity;
+pub mod pairing;
 pub mod receive;
 pub const CHANGED: u32 = WM_APP + 49;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
@@ -74,7 +76,32 @@ pub struct Peer {
     pub last_seen_ms: u64,
 }
 
+fn matches_phone(alias: &str, port: u16, fingerprint: &str) -> bool {
+    port == 53318
+        && localsend_proto::is_valid_sha256_hex(fingerprint)
+        && alias == format!("Island {}", fingerprint[..6].to_ascii_uppercase())
+}
+
+// The original Companion saved a favorite only after a successful upload.
+// Keep those pairings, but never treat arbitrary LocalSend favorites as phones.
+pub fn paired_phone(o: &crate::prefs::Options) -> Option<&SavedPeer> {
+    o.favorite_peer.as_ref().filter(|s| {
+        o.wifi_favorite_enabled
+            && s.https
+            && matches_phone(&s.alias, s.port, &s.fingerprint)
+            && Peer::from_saved(s).is_some()
+    })
+}
+
 impl Peer {
+    pub fn paired_with(&self, options: &crate::prefs::Options) -> bool {
+        paired_phone(options).is_some_and(|saved| {
+            self.https
+                && self.port == saved.port
+                && self.fingerprint.eq_ignore_ascii_case(&saved.fingerprint)
+        })
+    }
+
     // Only offer an unconfirmed address if the upload will verify the saved
     // certificate before writing any HTTP headers or file data.
     pub fn saved_target(options: &crate::prefs::Options) -> Option<Self> {
@@ -157,20 +184,14 @@ impl ShareSnapshot {
     // fingerprint lets us follow the phone if its LAN address changed.
     pub fn favorite_target(&self, options: &crate::prefs::Options) -> Option<Peer> {
         let saved = Peer::saved_target(options)?;
-        if let Some(live) = self
-            .peers
-            .iter()
-            .find(|p| p.https && p.fingerprint.eq_ignore_ascii_case(&saved.fingerprint))
-        {
+        if let Some(live) = self.peers.iter().find(|p| {
+            p.https
+                && p.port == saved.port
+                && p.fingerprint.eq_ignore_ascii_case(&saved.fingerprint)
+        }) {
             return Some(live.clone());
         }
-        // Do not displace two live devices or duplicate a reused address.
-        (self.peers.len() < 2
-            && !self
-                .peers
-                .iter()
-                .any(|p| p.ip == saved.ip && p.port == saved.port))
-        .then_some(saved)
+        Some(saved)
     }
 }
 
@@ -187,13 +208,13 @@ fn post_changed(hwnd: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// Rotating diagnostic logger (%APPDATA%\WinIsland-LocalSend\localsend.log)
+// Rotating diagnostic logger (%APPDATA%\WinIsland-Companion\localsend.log)
 // ---------------------------------------------------------------------------
 
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn default_log_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("WinIsland-LocalSend/localsend.log"))
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("WinIsland-Companion/localsend.log"))
 }
 
 fn format_utc_timestamp(now: SystemTime) -> String {
@@ -512,10 +533,10 @@ fn resolve_identity<'a>(
     fallback_fp: &str,
 ) -> (Option<&'a ClientIdentity>, String) {
     let id = cell
-        .get_or_init(|| match ClientIdentity::generate() {
+        .get_or_init(|| match identity::load() {
             Ok(id) => {
                 log_info(format!(
-                    "Generated ephemeral ECDSA P-256 identity fp={}",
+                    "Loaded protected companion identity fp={}",
                     id.fingerprint
                 ));
                 Some(id)
@@ -2752,7 +2773,7 @@ mod tests {
     trait ReadWrite: Read + Write {}
     impl<T: Read + Write> ReadWrite for T {}
 
-    fn test_payload(size: usize) -> (Vec<u8>, Vec<UploadPayload>) {
+    pub(super) fn test_payload(size: usize) -> (Vec<u8>, Vec<UploadPayload>) {
         let mut data = vec![0u8; size];
         for (i, b) in data.iter_mut().enumerate() {
             *b = (i.wrapping_mul(37).wrapping_add(13)) as u8;

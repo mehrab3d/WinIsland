@@ -40,7 +40,7 @@ try {
     do {
         if ($app.HasExited -or $timer.Elapsed.TotalSeconds -gt 8) { throw 'No visible idle window.' }
         $app.Refresh()
-        $window = [IslandCounters]::FindWindow("WinIsland.LocalSend.Overlay.v1","WinIsland")
+        $window = [IslandCounters]::FindWindow("WinIsland.Companion.Overlay.v1","WinIsland")
         if ($window -ne 0 -and [IslandCounters]::Owner($window) -ne $app.Id) { $window = [IntPtr]::Zero }
         if ($window -eq 0) {Start-Sleep -Milliseconds 10}
     } while ($window -eq 0 -or ![IslandCounters]::IsWindowVisible($window))

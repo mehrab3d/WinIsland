@@ -16,7 +16,7 @@ const MUTED: u32 = 0xa5a9b6;
 const DIM: u32 = 0x858996;
 const BUTTON: u32 = 0x30323a;
 pub(super) const EDIT_BG: u32 = 0x111216;
-const NOTES: [&str; 11] = [
+const NOTES: [&str; 12] = [
     "Visibility, position and shortcuts",
     "Accent color, idle display and island size",
     "Choose how the island expands and settles",
@@ -28,6 +28,7 @@ const NOTES: [&str; 11] = [
     "Input device, activity and mute controls",
     "Folder monitoring and file actions",
     "Timers, charging and headphone alerts",
+    "Only sending files to Android requires pairing.",
 ];
 type BoxF = [f32; 4];
 fn rect([x, y, w, h]: BoxF) -> D2D_RECT_F {
@@ -244,7 +245,7 @@ impl Canvas {
         }
         self.text("WinIsland", [72., 17., 130., 25.], FG, Brand, false);
         self.text(
-            concat!("LocalSend · v", env!("CARGO_PKG_VERSION")),
+            concat!("Companion · v", env!("CARGO_PKG_VERSION")),
             [73., 40., 132., 20.],
             MUTED,
             Small,
@@ -261,7 +262,7 @@ impl Canvas {
         self.fill([RAIL_W as f32 - 1., 0., 1., WINDOW_H as f32], 0., EDGE);
         self.brand(tint);
         self.text("Settings", [26., 65., 108., 25.], MUTED, Caption, false);
-        self.text("Modules", [26., 264., 116., 25.], MUTED, Caption, false);
+        self.text("Modules", [26., 248., 116., 25.], MUTED, Caption, false);
         self.text(PAGES[page].0, [x, 15., w - 92., 37.], FG, Title, false);
         self.text(NOTES[page], [x, 50., w, 22.], MUTED, Normal, false);
         self.fill([x, 590., w, 1.], 0., EDGE);

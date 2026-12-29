@@ -40,7 +40,7 @@ pub enum Action {
     Review,
     DragCard,
     Sound,
-    SendToPeer(usize),
+    PhoneSettings,
     SendToFavorite,
     RefreshPeers,
     CancelSend,
@@ -111,6 +111,7 @@ pub enum Alert {
     Copied,
     ShareDone(String, usize),
     ShareError(String),
+    PhoneNeeded,
 }
 impl Alert {
     pub fn can_replace_hovered(&self, other: &Self) -> bool {
@@ -140,14 +141,16 @@ impl Alert {
                         o.json
                     }
             }
-            Self::ShareDone(..) | Self::ShareError(_) => f.tray && o.wifi_transfer,
+            Self::PhoneNeeded | Self::ShareDone(..) | Self::ShareError(_) => {
+                f.tray && o.wifi_transfer
+            }
         }
     }
     pub fn duration(&self, o: &Options) -> u64 {
         match self {
             Self::Volume(..) | Self::Brightness(_) | Self::Caps(_) => o.hud as u64,
             Self::Ready(_) | Self::Image(..) | Self::Text(..) => 4000,
-            Self::ShareError(_) => 6000,
+            Self::PhoneNeeded | Self::ShareError(_) => 6000,
             _ => 3000,
         }
     }
@@ -460,6 +463,11 @@ impl View {
                         format!("Sent {count} items to {}", short(alias, 14))
                     };
                 }
+                Alert::PhoneNeeded => {
+                    line.label = "Connect the phone app first".into();
+                    line.sub = "Settings → Phone connection".into();
+                    line.primary = PhoneSettings;
+                }
                 Alert::ShareError(msg) => {
                     line.label = "Send failed".into();
                     line.sub = msg.clone();
@@ -470,7 +478,7 @@ impl View {
             let (w, h) = match a {
                 Alert::Ready(_) => (328, 64),
                 Alert::Image(..) | Alert::Text(..) => (348, 68),
-                Alert::ShareError(_) => (368, 68),
+                Alert::PhoneNeeded | Alert::ShareError(_) => (368, 68),
                 _ => (282, 58),
             };
             v.card = Some((w, h, line));
@@ -631,11 +639,11 @@ impl View {
                     }
                     ShareState::WaitingAccept { alias } => {
                         l.label = format!("Waiting for {}", short(alias, 14));
-                        l.sub = "Accept on phone (or Quick Save)".into();
+                        l.sub = "Connecting to your phone…".into();
                         l.add("Cancel", CancelSend);
                     }
                     _ => {
-                        let favorite = s.favorite_target(o);
+                        let favorite = s.favorite_target(o).filter(|p| p.paired_with(o));
                         if let Some(err) = &s.last_error {
                             l.sub = short(err, 48);
                         } else if favorite.as_ref().is_some_and(|p| p.last_seen_ms == 0) {
@@ -644,30 +652,18 @@ impl View {
                             l.sub = if matches!(s.state, ShareState::Discovering) {
                                 "Looking on Wi-Fi…".into()
                             } else {
-                                "Open LocalSend on phone".into()
+                                "Enable WinIsland on phone".into()
                             };
                         }
-                        // Buttons are laid out from right to left. Keep the favorite
-                        // beside Refresh so another reply cannot shift its hit area.
-                        let other_slots = if favorite.is_some() { 1 } else { 2 };
-                        for (i, peer) in s
-                            .peers
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, p)| Some(*p) != favorite.as_ref())
-                            .take(other_slots)
-                        {
-                            l.add(short(&peer.alias, 12), SendToPeer(i));
-                        }
                         if let Some(peer) = favorite {
-                            l.add(short(&peer.alias, 12), SendToFavorite);
+                            l.add(peer.alias, SendToFavorite);
                         }
                         l.add("↻", RefreshPeers);
                         l.add("×", ClearSend);
                     }
                 }
             } else {
-                l.sub = "Open LocalSend on phone".into();
+                l.sub = "Enable WinIsland on phone".into();
                 l.add("↻", RefreshPeers);
                 l.add("×", ClearSend);
             }
@@ -977,7 +973,7 @@ impl View {
                 l.sub = String::new();
                 l.progress = None;
                 for (title, action) in &mut l.buttons {
-                    if matches!(action, Action::SendToPeer(_) | Action::SendToFavorite) {
+                    if matches!(action, Action::SendToFavorite) {
                         *title = Cow::Borrowed("");
                     }
                 }
@@ -1554,9 +1550,9 @@ mod tests {
         );
 
         options.favorite_peer = Some(crate::prefs::SavedPeer {
-            alias: "Test phone".into(),
+            alias: "Island AAAAAA".into(),
             ip: "192.168.1.20".into(),
-            port: 53317,
+            port: 53318,
             https: true,
             fingerprint: "A".repeat(64),
         });
@@ -1594,8 +1590,15 @@ mod tests {
         assert!(live.lines[0].sub.is_empty());
         assert_eq!(snap.favorite_target(&options), Some(phone));
         let buttons = controls(&live);
-        assert!(buttons.iter().any(|r| r.action == Action::SendToPeer(0)));
-        assert!(!buttons.iter().any(|r| r.action == Action::SendToPeer(1)));
+        assert_eq!(
+            buttons
+                .iter()
+                .filter(|r| r.action == Action::SendToFavorite)
+                .count(),
+            1
+        );
+        assert!(!snap.peers[0].paired_with(&options));
+        assert!(snap.peers[1].paired_with(&options));
     }
 
     #[test]
@@ -1631,9 +1634,9 @@ mod tests {
         });
         assert!(v.lines.iter().any(|l| l.row == Row::Share));
         assert!(
-            controls(&v)
+            !controls(&v)
                 .iter()
-                .any(|r| r.action == Action::SendToPeer(0))
+                .any(|r| r.action == Action::SendToFavorite)
         );
         // Dropping into File tray alone must NOT show the LocalSend row.
         let tray_only = View::build(Content {
@@ -1696,6 +1699,28 @@ mod tests {
         assert_eq!(compact.lines[0].progress, Some(0.5));
         compact.clear_private_content();
         assert!(compact.lines[0].label.is_empty() && compact.lines[0].progress.is_none());
+    }
+
+    #[test]
+    fn unpaired_send_points_to_phone_settings() {
+        let options = Options::default();
+        let v = View::build(Content {
+            audio: &Snapshot::default(),
+            timer: "",
+            paused: false,
+            tray: &[],
+            send_queue: &[],
+            share: None,
+            alert: Some(&Alert::PhoneNeeded),
+            drag: DropZone::None,
+            open: false,
+            focus: None,
+            options: &options,
+        });
+        let (_, _, line) = v.card.expect("missing phone connection prompt");
+        assert_eq!(line.label, "Connect the phone app first");
+        assert_eq!(line.primary, Action::PhoneSettings);
+        assert!(line.sub.contains("Phone connection"));
     }
 
     #[test]

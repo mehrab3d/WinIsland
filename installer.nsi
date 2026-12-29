@@ -24,7 +24,11 @@ UninstPage instfiles
 !macro CheckRunning
     retry:
     FindWindow $0 "WinIsland.LocalSend.Overlay.v1"
+    StrCmp $0 0 +2
+    Goto busy
+    FindWindow $0 "WinIsland.Companion.Overlay.v1"
     StrCmp $0 0 done
+    busy:
     MessageBox MB_RETRYCANCEL|MB_ICONINFORMATION "Quit WinIsland from its system tray menu, then click Retry." /SD IDCANCEL IDRETRY retry
     SetErrorLevel 1
     Abort
@@ -42,28 +46,35 @@ Section
     SetOutPath "$INSTDIR"
     File "/oname=WinIsland.exe" "target\release\winisland.exe"
     File "/oname=WinIsland.ico" "assets\WinIsland-Setup.ico"
+    File "Pair phone.cmd"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     CreateShortcut "$SMPROGRAMS\WinIsland.lnk" "$INSTDIR\WinIsland.exe" "" "$INSTDIR\WinIsland.ico" 0
+    CreateShortcut "$SMPROGRAMS\WinIsland - Pair phone.lnk" "$INSTDIR\WinIsland.exe" "--pair" "$INSTDIR\WinIsland.ico" 0
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WinIsland" "DisplayName" "WinIsland"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WinIsland" "DisplayVersion" "${VERSION}"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WinIsland" "UninstallString" '"$INSTDIR\Uninstall.exe"'
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WinIsland" "DisplayIcon" "$INSTDIR\WinIsland.ico"
     ; Preserve an existing login preference when moving from a portable build.
     ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandLocalSend"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandLocalSend"
+    StrCmp $0 "" 0 +2
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandCompanion"
     StrCmp $0 "" +2
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandLocalSend" '"$INSTDIR\WinIsland.exe" --background'
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandCompanion" '"$INSTDIR\WinIsland.exe" --background'
     IfSilent +2
     Exec '"$INSTDIR\WinIsland.exe"'
 SectionEnd
 
 Section "Uninstall"
     SetShellVarContext current
-    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandLocalSend"
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandCompanion"
     StrCmp $0 '"$INSTDIR\WinIsland.exe" --background' 0 +2
-    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandLocalSend"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandCompanion"
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WinIsland"
     Delete "$SMPROGRAMS\WinIsland.lnk"
+    Delete "$SMPROGRAMS\WinIsland - Pair phone.lnk"
     Delete "$INSTDIR\WinIsland.exe"
+    Delete "$INSTDIR\Pair phone.cmd"
     Delete "$INSTDIR\WinIsland.ico"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir "$INSTDIR"

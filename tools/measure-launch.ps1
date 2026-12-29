@@ -17,14 +17,14 @@ public static class IslandStart {
  [DllImport("dwmapi.dll")] static extern int DwmFlush();
  public static double[] Measure(string exe,int count){
   var ms=new double[count];
-  if (FindWindow("WinIsland.LocalSend.Overlay.v1","WinIsland")!=IntPtr.Zero)throw new Exception("Already running");
+  if (FindWindow("WinIsland.Companion.Overlay.v1","WinIsland")!=IntPtr.Zero)throw new Exception("Already running");
   for(int i=0;i<count;i++){
    var sw=Stopwatch.StartNew();
    using(var app=Process.Start(new ProcessStartInfo(exe){UseShellExecute=false})){
     IntPtr h;
     int process;
     do {
-    h=FindWindow("WinIsland.LocalSend.Overlay.v1","WinIsland");
+    h=FindWindow("WinIsland.Companion.Overlay.v1","WinIsland");
      if (h!=IntPtr.Zero && GetWindowThreadProcessId(h,out process)!=0 && process==app.Id && IsWindowVisible(h))break;
      if(app.HasExited || sw.Elapsed.TotalSeconds>3)throw new Exception("No visible window");
      Thread.Sleep(1);

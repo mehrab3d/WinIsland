@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [string]$MakeNsis = 'makensis.exe',
+    [switch]$WithAndroid,
     [switch]$Publish,
     [string]$GitHubCommand = 'gh',
     [string]$Notes
@@ -51,9 +52,13 @@ try {
     if ($setup.VersionInfo.FileVersion -ne $version) { throw 'Incorrect installer version.' }
     $hash = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Output "$tag  $hash  $($setup.FullName)"
+    if ($WithAndroid -or $Publish) {
+        & "$PSScriptRoot\android-release.ps1" -Version $version
+        $apk = Get-Item -LiteralPath '.\WinIsland-Receiver.apk'
+    }
     if ($Publish) {
         if ((git rev-parse HEAD) -ne $head -or (git status --porcelain)) { throw 'Source changed during the build.' }
-        & $GitHubCommand release create $tag $setup.FullName -R $repo --target $head --title "WinIsland $tag" --notes $Notes --latest
+        & $GitHubCommand release create $tag $setup.FullName $apk.FullName -R $repo --target $head --title "WinIsland $tag" --notes $Notes --latest
         if ($LASTEXITCODE -ne 0) { throw 'GitHub release failed.' }
     }
 } finally {

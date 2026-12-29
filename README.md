@@ -1,52 +1,55 @@
 # WinIsland
 
-WinIsland puts media controls, focus timers, system indicators and a file tray at the top of your Windows desktop. Drag files onto the island to share them with nearby devices using the [LocalSend protocol](https://github.com/localsend/protocol).
+WinIsland puts media controls, focus timers, system indicators and a file tray at the top of your Windows desktop. You can use the island without a phone. Pair the optional Android app to send files from the island to your phone.
 
-**[Download WinIsland for Windows x64](https://github.com/mehrab3d/WinIsland/releases/latest/download/WinIsland-Setup.exe)** · [Release notes](https://github.com/mehrab3d/WinIsland/releases/latest)
+**[Windows x64 installer](https://github.com/mehrab3d/WinIsland/releases/latest/download/WinIsland-Setup.exe)** · **[Android 10+ APK](https://github.com/mehrab3d/WinIsland/releases/latest/download/WinIsland-Receiver.apk)** · [Release notes](https://github.com/mehrab3d/WinIsland/releases/latest)
 
 ## Install or upgrade
 
-1. Finish any transfers. If WinIsland is running, right-click its tray icon and select **Quit WinIsland**.
-2. Run `WinIsland-Setup.exe`. Setup installs for your Windows account and keeps your preferences.
-3. Left-click the tray icon to open Settings. The current version appears below the app name.
+1. Finish any transfers and quit any running WinIsland or Companion from its system tray menu.
+2. Run `WinIsland-Setup.exe`. It installs for your Windows account. Click the tray icon to open Settings.
+3. If you already have the original Android receiver, install `WinIsland-Receiver.apk` over it once to enable update checks. Keep the original app installed to preserve your pairing.
 
-If you received an older build directly from a friend, install v0.2.0 or later once to get update notifications. The download link above always points to the latest stable installer.
+Setup prefers your existing Companion settings and PC identity. If you used the older LocalSend edition, your preferences carry over and you'll need to pair the phone before sending. You can still use Receive on Windows with a compatible [LocalSend](https://github.com/localsend/protocol) sender.
+
+## Connect a phone
+
+1. Connect both devices to the same trusted Wi-Fi network. On Windows open **Settings → Phone connection → Show QR**. You can also choose **Pair phone** in the tray menu or Start menu, or use `Pair phone.cmd` in the installation folder.
+2. **Download APK** opens the latest GitHub download in your phone camera. Skip this code if you have the current app.
+3. **Pair phone** works with **Scan QR code** inside the Android app. Compare the code on both screens, then tap **Pair and receive**. You can also enter the 16 characters manually and tap **Start receiving**.
+4. Keep the QR window open until Windows asks for confirmation. Check that the **Island XXXXXX** name matches your phone, then confirm.
+5. Drop files onto **Send** and choose your paired phone. Android saves files automatically to **Downloads/WinIsland**. Dropping onto **File tray** keeps items on your PC. If you try to send before pairing, click the prompt to open Phone connection.
+
+To pause receiving, use the Android app, its notification or its Quick Settings tile. **Resume after restart** is optional. To change PCs, use **Forget PC** on the phone. To remove the phone from Windows, use **Disconnect** in Phone connection.
+
+Pairing uses local network discovery and certificate verification. The phone accepts one PC at a time. If it doesn't appear, check that it says **Ready to receive**, both devices are on the same private IPv4 subnet and the network allows multicast. Guest Wi-Fi may isolate devices. Discovery uses UDP 53317 and the receiver uses HTTPS on TCP 53318. Keep these ports local to your network.
 
 ## Updates
 
-WinIsland checks GitHub for a stable release about 30 seconds after launch and once a day while running. Click the Windows notification to review a new version. You can also right-click the tray icon and select **Check for updates…**. Turn off **Check automatically** there to use only manual checks.
+Both apps can check GitHub daily. Downloads and installation require your approval. Files and pairing details stay on your devices. Local transfers work without an internet connection.
 
-WinIsland asks before downloading and again before closing the app and opening Setup. It compares the downloaded size and SHA-256 checksum with the release asset on GitHub. Choose **No** at the installation prompt to keep the verified installer in Downloads for later. If Windows notifications are muted, updates are still available from the tray menu.
+- **Windows** — click an update notification or choose **Check for updates** from the tray. Use **Check automatically** to turn background checks on or off. Setup is unsigned and Windows may show a warning.
+- **Android** — scroll down to **Check for updates** or **Check daily for updates**. Android may ask you to allow installations from WinIsland. You can turn this permission off after updating. The release APK has debugging disabled and retains the original development signing certificate for in-place upgrades.
 
-Update checks contact GitHub over HTTPS and do not require a GitHub sign-in. The requests do not include your files, settings or nearby devices. The installer is unsigned. Only download it from this repository.
+Download only from this repository. Both updaters check the file size and SHA-256 digest published by GitHub. Android also checks the app ID, version and signer before offering installation.
 
-## Local file transfer
+## Build
 
-Put both devices on the same trusted network, open LocalSend on the receiving device, and drop a file on the island. Choose the destination and accept the transfer on the other device. Local file transfers and internet update checks work independently.
-
-## Build on Windows
-
-Use Rust and Cargo with the 2024 edition on Windows x64. The release builds with the GNU toolchain and MinGW-w64. If you use the MSVC toolchain, install the Visual Studio C++ build tools and Windows SDK. Packaging uses NSIS 3.
+Use Rust 2024 on Windows x64, a matching native toolchain and NSIS 3. The Android project uses the Gradle wrapper, Android SDK 36 and Android Studio's Java runtime. You can set `ANDROID_HOME` and `JAVA_HOME` to use other installation paths.
 
 ```powershell
 cargo test --locked
-cargo run --release --locked
-```
-
-To run tests and build the installer in the project root, put `makensis.exe` on PATH or pass its location using `-MakeNsis`.
-
-```powershell
 .\tools\release.ps1 -MakeNsis 'C:\Program Files (x86)\NSIS\makensis.exe'
+Push-Location android
+.\gradlew.bat testDebugUnitTest lintRelease assembleRelease
+Pop-Location
 ```
 
-## Publish an update
+Local Android builds use your machine's development signing key. Only builds signed with the original certificate can update the published app.
 
-1. Increase the stable `x.y.z` package version in `Cargo.toml`. Run `cargo check` to update `Cargo.lock`.
-2. Review the changes, commit both version files with the source, and push the release commit to `main`.
-3. With GitHub CLI authenticated for this repository, run the following with the actual release notes. Use `-GitHubCommand` to specify a CLI wrapper if needed.
+## Publish a release
 
-```powershell
-.\tools\release.ps1 -Publish -Notes 'Describe the changes in this version.'
-```
-
-The script tests the code, builds the installer and publishes it as `WinIsland-Setup.exe` on a stable `vX.Y.Z` release. Keep this asset name so older installations can find it. To check the public release against the installer you just built, run `cargo test --locked live_release -- --ignored`.
+1. Set the same stable `x.y.z` version in `Cargo.toml` and `android/app/build.gradle.kts`. Run `cargo check` to refresh `Cargo.lock`. Android versions use up to three digits each for the minor and patch numbers.
+2. Run `.\tools\release.ps1 -WithAndroid` with NSIS on PATH to test and package both files. The script checks the APK's package ID, version, debugging status and original signing certificate. Keep all keys outside the repository.
+3. Review and commit the changes, then push the release commit to `main`. Run `.\tools\release.ps1 -Publish -Notes 'Describe the changes in this version.'` with GitHub CLI authenticated for the repository. You can provide a CLI wrapper with `-GitHubCommand`.
+4. Keep both asset names on every stable release so the QR code and updaters continue to work. Check the published installer with `cargo test --locked live_release -- --ignored`.

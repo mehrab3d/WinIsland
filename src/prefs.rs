@@ -210,17 +210,25 @@ impl Options {
         }
     }
     fn path() -> Option<PathBuf> {
-        Some(PathBuf::from(std::env::var_os("APPDATA")?).join("WinIsland-LocalSend/settings.json"))
-    }
-    fn legacy_path() -> Option<PathBuf> {
-        Some(PathBuf::from(std::env::var_os("APPDATA")?).join("WinIsland/settings.json"))
+        Some(PathBuf::from(std::env::var_os("APPDATA")?).join("WinIsland-Companion/settings.json"))
     }
     pub fn load() -> Self {
-        Self::path()
-            .and_then(|p| fs::read(p).ok())
-            .or_else(|| Self::legacy_path().and_then(|p| fs::read(p).ok()))
-            .and_then(|b| Self::decode(&b))
+        std::env::var_os("APPDATA")
+            .and_then(|base| Self::load_from(Path::new(&base)))
             .unwrap_or_default()
+    }
+    fn load_from(base: &Path) -> Option<Self> {
+        ["WinIsland-Companion", "WinIsland-LocalSend", "WinIsland"]
+            .into_iter()
+            .find_map(|dir| {
+                let mut settings =
+                    Self::decode(&fs::read(base.join(dir).join("settings.json")).ok()?)?;
+                // A LocalSend favorite never went through Companion phone pairing.
+                if dir != "WinIsland-Companion" {
+                    settings.favorite_peer = None;
+                }
+                Some(settings)
+            })
     }
     fn decode(b: &[u8]) -> Option<Self> {
         #[derive(Deserialize)]
@@ -320,7 +328,7 @@ pub fn login() -> bool {
         RegGetValueW(
             HKEY_CURRENT_USER,
             RUN,
-            w!("WinIslandLocalSend"),
+            w!("WinIslandCompanion"),
             RRF_RT_REG_SZ,
             None,
             None,
@@ -344,7 +352,7 @@ pub fn set_login(on: bool) -> bool {
         let result = if on {
             RegSetValueExW(
                 key,
-                w!("WinIslandLocalSend"),
+                w!("WinIslandCompanion"),
                 None,
                 REG_SZ,
                 Some(std::slice::from_raw_parts(
@@ -353,7 +361,7 @@ pub fn set_login(on: bool) -> bool {
                 )),
             )
         } else {
-            RegDeleteValueW(key, w!("WinIslandLocalSend"))
+            RegDeleteValueW(key, w!("WinIslandCompanion"))
         };
         let _ = RegCloseKey(key);
         result == ERROR_SUCCESS || (!on && result == ERROR_FILE_NOT_FOUND)
@@ -362,6 +370,37 @@ pub fn set_login(on: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_settings_take_precedence_over_previous_versions() {
+        let root = std::env::temp_dir().join(format!("winisland-settings-{}", std::process::id()));
+        for (dir, width) in [
+            ("WinIsland", 310),
+            ("WinIsland-LocalSend", 320),
+            ("WinIsland-Companion", 330),
+        ] {
+            let options = Options {
+                width,
+                check_updates: false,
+                favorite_peer: Some(SavedPeer {
+                    alias: "Island AAAAAA".into(),
+                    ip: "192.168.1.20".into(),
+                    port: 53318,
+                    https: true,
+                    fingerprint: "A".repeat(64),
+                }),
+                ..Options::default()
+            };
+            options
+                .save_to(&root.join(dir).join("settings.json"))
+                .unwrap();
+            let loaded = Options::load_from(&root).unwrap();
+            assert_eq!(loaded.width, width);
+            assert_eq!(loaded.favorite_peer.is_some(), dir == "WinIsland-Companion");
+            assert!(!loaded.check_updates);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn idle_style_survives_upgrade_and_round_trip() {
         let mut o = Options::decode(br#"{"version":4,"clock":false,"battery":true,"military":true,"seconds":true,"percent":false,"bolt":false,"width":380}"#).unwrap();

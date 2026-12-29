@@ -54,8 +54,8 @@ use windows::{
     core::{BOOL, Error, HSTRING, PCWSTR, Result, w},
 };
 
-const CLASS: PCWSTR = w!("WinIsland.LocalSend.Overlay.v1");
-const EDGE_CLASS: PCWSTR = w!("WinIsland.LocalSend.Edge.v1");
+const CLASS: PCWSTR = w!("WinIsland.Companion.Overlay.v1");
+const EDGE_CLASS: PCWSTR = w!("WinIsland.Companion.Edge.v1");
 const REFRESH: u32 = WM_APP + 4;
 const CANCEL_PRESS: u32 = WM_APP + 5;
 const POPUP: u32 = WM_APP + 6;
@@ -163,6 +163,7 @@ struct App {
     options: Options,
     settings: settings::Settings,
     updates: updates::Updater,
+    pairing: localsend::pairing::Panel,
     timers: Timers,
     alert: Option<Alert>,
     pending: Option<(Alert, u64)>,
@@ -707,11 +708,8 @@ impl App {
                 "Enable transfers to use Receive on the island.".into()
             } else if let Some(err) = &self.share_snap.last_error {
                 format!("Last error: {err}")
-            } else if !self.share_snap.peers.is_empty() {
-                format!(
-                    "{} phone(s) nearby · SHA-256 pinned",
-                    self.share_snap.peers.len()
-                )
+            } else if localsend::paired_phone(&self.options).is_none() {
+                "Connect the phone app before sending files.".into()
             } else {
                 "Accepted files go to Downloads / WinIsland.".into()
             },
@@ -723,6 +721,21 @@ impl App {
             self.settings.sync(&self.options, &model)?;
         }
         Ok(())
+    }
+    fn open_pairing(&mut self) {
+        if self.receiving() || self.share_snap.state.is_active() {
+            unsafe {
+                let _ = MessageBoxW(
+                    Some(self.window),
+                    w!("Finish your transfer before pairing a phone."),
+                    w!("WinIsland"),
+                    MB_OK,
+                );
+            }
+            return;
+        }
+        self.pairing
+            .show(self.window, self.options.wifi_alias.clone());
     }
     fn open_settings(&mut self) -> Result<()> {
         self.leave_keyboard();
@@ -1091,7 +1104,7 @@ impl App {
             self.send_queue.clear();
             self.share = None;
             self.share_snap = localsend::ShareSnapshot::default();
-        } else if o.wifi_passive {
+        } else if o.wifi_passive && localsend::paired_phone(o).is_some() {
             if self
                 .share
                 .as_ref()
@@ -1185,7 +1198,9 @@ impl App {
         self.redraw()
     }
     fn discover_phones(&mut self) {
-        if !(self.options.features.tray && self.options.wifi_transfer) {
+        if !(self.options.features.tray && self.options.wifi_transfer)
+            || localsend::paired_phone(&self.options).is_none()
+        {
             return;
         }
         let alias = self.options.wifi_alias.clone();
@@ -1223,7 +1238,8 @@ impl App {
             (worker.read(), fav, alert)
         };
         if let Some(fav) = fav
-            && self.options.wifi_favorite_enabled
+            && localsend::paired_phone(&self.options)
+                .is_some_and(|p| p.fingerprint.eq_ignore_ascii_case(&fav.fingerprint))
             && self.options.favorite_peer.as_ref() != Some(&fav)
         {
             self.options.favorite_peer = Some(fav);
@@ -1494,11 +1510,17 @@ impl App {
                 }
             }
             DragCard => {}
-            SendToPeer(_) | SendToFavorite => {
-                let peer = match action {
-                    SendToPeer(i) => self.share_snap.peers.get(i).cloned(),
-                    _ => self.share_snap.favorite_target(&self.options),
-                };
+            PhoneSettings => {
+                self.dismiss();
+                self.open_settings()?;
+                return self.command(settings::PHONE_PAGE);
+            }
+            SendToFavorite => {
+                let peer = self.share_snap.favorite_target(&self.options);
+                if !peer.as_ref().is_some_and(|p| p.paired_with(&self.options)) {
+                    self.notify(Alert::PhoneNeeded);
+                    return self.redraw();
+                }
                 if self.options.features.tray
                     && self.options.wifi_transfer
                     && !self.send_queue.is_empty()
@@ -1553,6 +1575,10 @@ impl App {
         let previous_checks = self.options.check_updates;
         match id {
             settings::OPEN => return self.open_settings(),
+            shell::PAIR_PHONE => {
+                self.open_pairing();
+                return Ok(());
+            }
             shell::CHECK_UPDATES => {
                 self.updates.request(self.window);
                 return Ok(());
@@ -1581,6 +1607,30 @@ impl App {
                     return self.redraw();
                 };
                 match id {
+                    settings::PHONE => {
+                        self.open_pairing();
+                        return Ok(());
+                    }
+                    settings::FORGET_PHONE => {
+                        if self.share_snap.state.is_active() {
+                            return Ok(());
+                        }
+                        if unsafe {
+                            MessageBoxW(
+                                Some(self.settings.hwnd),
+                                w!(
+                                    "Disconnect this phone? To remove the PC on Android, tap Forget PC there too."
+                                ),
+                                w!("WinIsland"),
+                                MB_YESNO | MB_DEFBUTTON2,
+                            )
+                        } != IDYES
+                        {
+                            return Ok(());
+                        }
+                        self.options.favorite_peer = None;
+                        self.send_queue.clear();
+                    }
                     settings::START => return self.act(Action::Pause),
                     settings::CANCEL => return self.act(Action::Cancel),
                     settings::MUTE => return self.act(Action::Mute),
@@ -1751,6 +1801,18 @@ impl App {
             shell::CHECK_SCREEN => self.visibility(false)?,
             shell::OVERLAY_MOVED => self.redraw()?,
             settings::OPEN_MESSAGE => self.open_settings()?,
+            localsend::pairing::OPEN => self.open_pairing(),
+            WM_TIMER if msg.wParam.0 == localsend::pairing::POLL => {
+                if let Some(phone) = self.pairing.poll(self.window) {
+                    self.options.wifi_favorite_enabled = true;
+                    self.options.favorite_peer = Some(phone);
+                    self.settings
+                        .set_storage_status(self.options.save().is_ok());
+                    self.send_queue.clear();
+                    self.configure();
+                    self.redraw()?;
+                }
+            }
             settings::ACTION_MESSAGE => self.command(msg.wParam.0)?,
             audio::CHANGED => self.audio_changed()?,
             localsend::CHANGED => self.share_changed()?,
@@ -1832,6 +1894,12 @@ impl App {
                     self.edge_slide.resume();
                     let items = target.take();
                     if zone == transfer::DropZone::Send && self.options.wifi_transfer {
+                        if localsend::paired_phone(&self.options).is_none() {
+                            self.send_queue.clear();
+                            self.dismiss();
+                            self.notify(Alert::PhoneNeeded);
+                            return self.redraw();
+                        }
                         if !self.share_snap.state.is_active() {
                             self.send_queue.clear();
                         }
@@ -1957,7 +2025,9 @@ impl App {
         self.configure();
         updates::Updater::schedule(self.window, self.options.check_updates);
         self.redraw()?;
-        if !std::env::args().any(|a| a == "--background") {
+        if std::env::args().any(|a| a == "--pair") {
+            self.open_pairing();
+        } else if !std::env::args().any(|a| a == "--background") {
             self.open_settings()?;
         }
         let mut msg = MSG::default();
@@ -2026,12 +2096,14 @@ fn run() -> Result<Option<updates::Installer>> {
         let _guard = Singleton(CreateMutexW(
             None,
             false,
-            w!("Local\\WinIsland.LocalSend.v1"),
+            w!("Local\\WinIsland.Companion.v1"),
         )?);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(hwnd) = FindWindowW(CLASS, PCWSTR::null()) {
                 let message = if std::env::args().any(|arg| arg == "--quit") {
                     WM_CLOSE
+                } else if std::env::args().any(|arg| arg == "--pair") {
+                    localsend::pairing::OPEN
                 } else if !std::env::args().any(|arg| arg == "--background") {
                     settings::OPEN_MESSAGE
                 } else {
@@ -2125,6 +2197,7 @@ fn run() -> Result<Option<updates::Installer>> {
             options,
             settings: settings::Settings::default(),
             updates: updates::Updater::default(),
+            pairing: Default::default(),
             timers: Timers::default(),
             alert: None,
             pending: None,

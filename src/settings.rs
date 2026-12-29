@@ -32,7 +32,7 @@ pub const CLOSE: usize = 390;
 pub const RESET: usize = 391;
 pub const RESET_ALL: usize = 392;
 const NAV: usize = 400;
-const CLASS: PCWSTR = w!("WinIsland.LocalSend.Settings.v2");
+const CLASS: PCWSTR = w!("WinIsland.Companion.Settings.v2");
 pub const POSITION: usize = 500;
 pub const FLOATING: usize = 501;
 pub const EDGE_ONLY: usize = 564;
@@ -98,7 +98,6 @@ pub const HEADPHONES: usize = 559;
 pub const WIFI_TRANSFER: usize = 560;
 pub const WIFI_PASSIVE: usize = 561;
 pub const WIFI_ALIAS: usize = 562;
-pub const WIFI_FAVORITE: usize = 563;
 const SWATCH: usize = 570;
 const PICK: usize = SWATCH + PRESETS.len();
 const FIELD: usize = 580;
@@ -109,7 +108,10 @@ const APPLY: usize = 584;
 pub fn is_color(id: usize) -> bool {
     (SWATCH..PICK).contains(&id) || matches!(id, APPLY | MATCH_ACCENT)
 }
-const PAGES: [(&str, &str); 11] = [
+pub const PHONE: usize = 566;
+pub const FORGET_PHONE: usize = 567;
+pub const PHONE_PAGE: usize = NAV + 11;
+const PAGES: [(&str, &str); 12] = [
     ("General", "\u{E713}"),
     ("Appearance", "\u{E771}"),
     ("Motion", "\u{E9D9}"),
@@ -121,6 +123,7 @@ const PAGES: [(&str, &str); 11] = [
     ("Microphone", "\u{E720}"),
     ("Downloads", "\u{E896}"),
     ("Focus and power", "\u{E916}"),
+    ("Phone connection", "\u{E8EA}"),
 ];
 #[derive(Default, Clone)]
 pub struct Model {
@@ -580,10 +583,42 @@ fn rows(page: usize, o: &Options, m: &Model) -> Vec<Row> {
                 o.wifi_transfer,
                 o.features.tray,
             ),
+            Row::action(
+                PHONE,
+                "Phone connection",
+                "Get the Android app or pair a phone.",
+                "Show QR",
+                true,
+            ),
+        ],
+        11 => vec![
+            Row::action(
+                PHONE,
+                "Pair phone",
+                "Download the Android app and scan your PC code.",
+                "Show QR",
+                true,
+            ),
+            Row::action(
+                FORGET_PHONE,
+                "Paired phone",
+                crate::localsend::paired_phone(o)
+                    .map(|p| p.alias.as_str())
+                    .unwrap_or("No phone paired"),
+                "Disconnect",
+                crate::localsend::paired_phone(o).is_some(),
+            ),
+            Row::toggle(
+                WIFI_TRANSFER,
+                "Send and receive over Wi-Fi",
+                &m.share_status,
+                o.wifi_transfer,
+                o.features.tray,
+            ),
             Row::toggle(
                 WIFI_PASSIVE,
-                "Find phones in the background",
-                "Receive listens only when you select it on the island.",
+                "Find phone in the background",
+                "Keep listening for a paired phone on your network.",
                 o.wifi_passive,
                 o.features.tray && o.wifi_transfer,
             ),
@@ -596,16 +631,6 @@ fn rows(page: usize, o: &Options, m: &Model) -> Vec<Row> {
                     .iter()
                     .position(|v| *v == o.wifi_alias)
                     .unwrap_or(0),
-                o.features.tray && o.wifi_transfer,
-            ),
-            Row::toggle(
-                WIFI_FAVORITE,
-                "Remember favorite phone",
-                o.favorite_peer
-                    .as_ref()
-                    .map(|p| p.alias.as_str())
-                    .unwrap_or("Save the last phone’s address and fingerprint on this PC."),
-                o.wifi_favorite_enabled,
                 o.features.tray && o.wifi_transfer,
             ),
         ],
@@ -840,10 +865,11 @@ pub fn change(page: usize, id: usize, index: usize, o: &mut Options) {
                 o.limit = d.limit;
                 o.expiry = d.expiry;
                 o.wifi_transfer = d.wifi_transfer;
+            }
+            11 => {
+                o.wifi_transfer = d.wifi_transfer;
                 o.wifi_passive = d.wifi_passive;
                 o.wifi_alias = d.wifi_alias;
-                o.wifi_favorite_enabled = d.wifi_favorite_enabled;
-                o.favorite_peer = None;
             }
             7 => {
                 o.private = d.private;
@@ -1008,12 +1034,6 @@ pub fn change(page: usize, id: usize, index: usize, o: &mut Options) {
                 o.wifi_alias = (*v).into();
             }
         }
-        WIFI_FAVORITE => {
-            o.wifi_favorite_enabled = !o.wifi_favorite_enabled;
-            if !o.wifi_favorite_enabled {
-                o.favorite_peer = None;
-            }
-        }
         _ => {}
     }
 }
@@ -1057,9 +1077,9 @@ fn bound(x: i32, y: i32, w: i32, h: i32) -> RECT {
 fn nav_rect(i: usize) -> RECT {
     bound(
         12,
-        94 + i as i32 * 42 + if i >= 4 { 34 } else { 0 },
+        94 + i as i32 * 38 + if i >= 4 { 34 } else { 0 },
         RAIL_W - 24,
-        40,
+        37,
     )
 }
 const FIXED: [(usize, &str); 4] = [
@@ -1138,11 +1158,12 @@ fn placement(page: usize, list: &[Row], index: usize) -> Placement {
             let h = match page {
                 6 if matches!(
                     row.id,
-                    FEATURES_TRAY | FILES | CLEAR | WIFI_TRANSFER | WIFI_PASSIVE | WIFI_FAVORITE
+                    FEATURES_TRAY | FILES | CLEAR | WIFI_TRANSFER | WIFI_PASSIVE
                 ) =>
                 {
                     50
                 }
+                6 if row.id == PHONE => 50,
                 6 => 36,
                 0 if matches!(row.id, FLOATING | EDGE_ONLY | HIDE_ISLAND) => 53,
                 0 => 43,
@@ -1368,7 +1389,7 @@ impl Settings {
                 self.hwnd = CreateWindowExW(
                     WS_EX_APPWINDOW,
                     CLASS,
-                    w!("WinIsland · LocalSend Settings"),
+                    w!("WinIsland · Companion Settings"),
                     WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                     (area.left + area.right - px(WINDOW_W)) / 2,
                     (area.top + area.bottom - px(WINDOW_H)) / 2,
@@ -1710,7 +1731,7 @@ mod tests {
         for _ in 0..3 {
             settings.show(HWND::default(), &o, &m)?;
             let hwnd = settings.hwnd;
-            for i in 0..11 {
+            for i in 0..PAGES.len() {
                 let _ = settings.action(NAV + i, &mut o, &m)?;
                 for row in rows(i, &o, &m) {
                     unsafe {
@@ -1772,7 +1793,7 @@ mod tests {
         assert!(o.edge_only);
         change(0, RESET, 0, &mut o);
         assert!(!o.edge_only);
-        for page in 0..11 {
+        for page in 0..PAGES.len() {
             assert!((1..=11).contains(&rows(page, &o, &m).len()));
         }
         change(6, WIFI_TRANSFER, 0, &mut o);
@@ -1784,8 +1805,12 @@ mod tests {
             https: true,
             fingerprint: "A".repeat(64),
         });
-        change(6, WIFI_FAVORITE, 0, &mut o);
-        assert!(!o.wifi_favorite_enabled && o.favorite_peer.is_none());
+        assert!(rows(11, &o, &m).iter().any(|r| r.id == PHONE && r.enabled));
+        assert!(
+            !rows(11, &o, &m)
+                .iter()
+                .any(|r| r.id == FORGET_PHONE && r.enabled)
+        );
         change(6, RESET, 0, &mut o);
         assert!(o.wifi_transfer && o.wifi_favorite_enabled);
         change(3, FEATURES_CLIPBOARD, 0, &mut o);
@@ -1826,8 +1851,12 @@ mod tests {
                 let mut bits = std::ptr::null_mut();
                 let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
                 let old = SelectObject(dc, bitmap.into());
-                for case in 0..15 {
-                    let page = if case >= 11 { 1 } else { case };
+                for case in 0..16 {
+                    let page = match case {
+                        11..=14 => 1,
+                        15 => 11,
+                        _ => case,
+                    };
                     PAGE.set(page);
                     let accent = if case == 12 {
                         Accent {

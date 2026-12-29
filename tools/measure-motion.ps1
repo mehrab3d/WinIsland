@@ -42,7 +42,7 @@ try {
     $clock=[Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Milliseconds 20
-        $window=[IslandMotion]::FindWindow('WinIsland.LocalSend.Overlay.v1','WinIsland')
+        $window=[IslandMotion]::FindWindow('WinIsland.Companion.Overlay.v1','WinIsland')
         if ($clock.Elapsed.TotalSeconds -gt 5 -or $app.HasExited){throw 'No test window.'}
     } until ([IslandMotion]::Ready($window,$app.Id))
     Start-Sleep -Milliseconds 1800
