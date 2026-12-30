@@ -60,15 +60,17 @@ Section
     StrCmp $0 "" 0 +2
     ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandCompanion"
     StrCmp $0 "" +2
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandCompanion" '"$INSTDIR\WinIsland.exe" --background'
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandCompanion" '"$INSTDIR\WinIsland.exe" --background --login'
+    ExecWait '"$INSTDIR\WinIsland.exe" --sync-login'
     IfSilent +2
     Exec '"$INSTDIR\WinIsland.exe"'
 SectionEnd
 
 Section "Uninstall"
     SetShellVarContext current
+    ExecWait '"$INSTDIR\WinIsland.exe" --remove-login'
     ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandCompanion"
-    StrCmp $0 '"$INSTDIR\WinIsland.exe" --background' 0 +2
+    StrCmp $0 '"$INSTDIR\WinIsland.exe" --background --login' 0 +2
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "WinIslandCompanion"
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WinIsland"
     Delete "$SMPROGRAMS\WinIsland.lnk"

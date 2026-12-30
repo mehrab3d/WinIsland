@@ -125,6 +125,7 @@ pub struct Options {
     pub headphones: bool,
     pub minutes: u16,
     pub wifi_transfer: bool,
+    pub wifi_auto: bool,
     pub wifi_passive: bool,
     pub wifi_alias: String,
     pub wifi_favorite_enabled: bool,
@@ -190,6 +191,7 @@ impl Default for Options {
             headphones: true,
             minutes: 25,
             wifi_transfer: true,
+            wifi_auto: true,
             wifi_passive: false,
             wifi_alias: "WinIsland PC".into(),
             wifi_favorite_enabled: true,
@@ -322,6 +324,7 @@ impl Options {
     }
 }
 const RUN: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+pub mod startup;
 pub fn login() -> bool {
     unsafe {
         let mut bytes = 0;
@@ -341,7 +344,7 @@ pub fn set_login(on: bool) -> bool {
     let Ok(path) = std::env::current_exe() else {
         return false;
     };
-    let command: Vec<_> = format!("\"{}\" --background\0", path.display())
+    let command: Vec<_> = format!("\"{}\" {}\0", path.display(), startup::ARGS)
         .encode_utf16()
         .collect();
     unsafe {
@@ -364,8 +367,13 @@ pub fn set_login(on: bool) -> bool {
             RegDeleteValueW(key, w!("WinIslandCompanion"))
         };
         let _ = RegCloseKey(key);
-        result == ERROR_SUCCESS || (!on && result == ERROR_FILE_NOT_FOUND)
+        if result != ERROR_SUCCESS && (on || result != ERROR_FILE_NOT_FOUND) {
+            return false;
+        }
     }
+    // The normal Windows Startup entry still works on managed PCs without task access.
+    startup::sync(!on);
+    true
 }
 #[cfg(test)]
 mod tests {

@@ -1415,14 +1415,17 @@ impl UploadPayload {
     }
 }
 
-fn build_payloads(items: Vec<Item>) -> Vec<UploadPayload> {
+fn build_payloads(items: &[Item]) -> Vec<UploadPayload> {
     let mut out = Vec::new();
     let mut text_n = 0usize;
     let mut img_n = 0usize;
     for item in items {
         match item {
-            Item::File(path) => {
-                let Ok(meta) = std::fs::metadata(&path) else {
+            Item::File(_) | Item::Browser(_) => {
+                let Some(path) = item.file_path() else {
+                    continue;
+                };
+                let Ok(meta) = std::fs::metadata(path) else {
                     continue;
                 };
                 if !meta.is_file() {
@@ -1432,9 +1435,9 @@ fn build_payloads(items: Vec<Item>) -> Vec<UploadPayload> {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "file".into());
-                let mime = localsend_proto::mime_for_path(&path);
+                let mime = localsend_proto::mime_for_path(path);
                 out.push(UploadPayload::File {
-                    path,
+                    path: path.to_owned(),
                     name,
                     size: meta.len(),
                     mime,
@@ -1448,12 +1451,12 @@ fn build_payloads(items: Vec<Item>) -> Vec<UploadPayload> {
                     format!("snippet-{text_n}.txt")
                 };
                 out.push(UploadPayload::Text {
-                    bytes: text.into_bytes(),
+                    bytes: text.as_bytes().to_vec(),
                     name,
                 });
             }
             Item::Image(dib) => {
-                let Some(header) = localsend_proto::bmp_file_header(&dib) else {
+                let Some(header) = localsend_proto::bmp_file_header(dib) else {
                     continue;
                 };
                 img_n += 1;
@@ -1462,7 +1465,11 @@ fn build_payloads(items: Vec<Item>) -> Vec<UploadPayload> {
                 } else {
                     format!("image-{img_n}.bmp")
                 };
-                out.push(UploadPayload::Image { header, dib, name });
+                out.push(UploadPayload::Image {
+                    header,
+                    dib: dib.clone(),
+                    name,
+                });
             }
         }
     }
@@ -2287,7 +2294,7 @@ fn run_upload(
         post_changed(hwnd);
     };
 
-    let payloads = build_payloads(items);
+    let payloads = build_payloads(&items);
     if payloads.is_empty() {
         set_state(ShareState::Error("No sendable files".into()));
         return;

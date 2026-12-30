@@ -21,10 +21,10 @@ import kotlin.concurrent.thread
 
 private const val KEY = "winisland-receiver-tls-v2"
 
-private fun fingerprint(cert: X509Certificate): String =
+internal fun fingerprint(cert: X509Certificate): String =
     MessageDigest.getInstance("SHA-256").digest(cert.encoded).joinToString("") { "%02X".format(it) }
 
-private object PhoneIdentity {
+internal object PhoneIdentity {
     @Synchronized fun load(): KeyStore.PrivateKeyEntry {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         if (!store.containsAlias(KEY)) {
@@ -46,7 +46,7 @@ private object PhoneIdentity {
     }
 }
 
-private class Keys(val entry: KeyStore.PrivateKeyEntry) : X509ExtendedKeyManager() {
+internal class Keys(val entry: KeyStore.PrivateKeyEntry) : X509ExtendedKeyManager() {
     override fun getPrivateKey(alias: String?) = if (alias == KEY) entry.privateKey else null
     override fun getCertificateChain(alias: String?) =
         if (alias == KEY) arrayOf(entry.certificate as X509Certificate) else null
@@ -56,21 +56,23 @@ private class Keys(val entry: KeyStore.PrivateKeyEntry) : X509ExtendedKeyManager
         chooseServerAlias(type, issuers, null)
     override fun getServerAliases(type: String?, issuers: Array<out Principal>?) =
         if (type == "EC") arrayOf(KEY) else null
-    override fun chooseClientAlias(types: Array<out String>?, issuers: Array<out Principal>?, socket: Socket?): String? = null
-    override fun getClientAliases(type: String?, issuers: Array<out Principal>?): Array<String>? = null
+    override fun chooseClientAlias(types: Array<out String>?, issuers: Array<out Principal>?, socket: Socket?) =
+        if (types?.contains("EC") == true) KEY else null
+    override fun getClientAliases(type: String?, issuers: Array<out Principal>?) = getServerAliases(type, issuers)
 }
 
 // Private, self-signed desktop identities have no system CA. Check their DER pin here
 // and check the negotiated session peer again, including on resumed sessions.
 @android.annotation.SuppressLint("CustomX509TrustManager")
-private class PairedPc(private val pin: () -> String) : X509TrustManager {
+internal class PairedPc(private val pin: () -> String) : X509TrustManager {
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     override fun checkClientTrusted(chain: Array<out X509Certificate>?, type: String?) {
         val leaf = chain?.firstOrNull() ?: throw CertificateException("No client certificate")
         if (!matchesPin(pin(), fingerprint(leaf))) throw CertificateException("Unknown PC")
     }
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, type: String?) {
-        throw CertificateException("Server only")
+        val leaf = chain?.firstOrNull() ?: throw CertificateException("No PC certificate")
+        if (!matchesPin(pin(), fingerprint(leaf))) throw CertificateException("Unknown PC")
     }
 }
 
@@ -88,7 +90,7 @@ internal data class WifiLink(val ip: Inet4Address, val prefix: Int, val device: 
 }
 
 internal class Endpoint(
-    context: Context, private val link: WifiLink,
+    private val context: Context, private val link: WifiLink,
     private val pin: () -> String, private val protocol: (String) -> Protocol,
     private val failed: () -> Unit
 ) : Closeable {
@@ -171,6 +173,8 @@ internal class Endpoint(
         socket.startHandshake()
         val peer = fingerprint(socket.session.peerCertificates[0] as X509Certificate)
         if (!matchesPin(pin(), peer) || closed) return
+        if (context.settings.getString("pcAddress", null) != socket.inetAddress.hostAddress)
+            context.settings.edit().putString("pcAddress", socket.inetAddress.hostAddress).apply()
         socket.soTimeout = 25000
         var status = 200
         val text = try {

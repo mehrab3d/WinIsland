@@ -124,10 +124,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             shell::TRAY => match lp.0 as u32 {
                 WM_RBUTTONUP | WM_CONTEXTMENU => post(POPUP),
                 WM_LBUTTONUP => post(settings::OPEN_MESSAGE),
-                windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK => {
-                    let _ =
-                        PostMessageW(Some(hwnd), SELECT, WPARAM(shell::CHECK_UPDATES), LPARAM(0));
-                }
                 _ => {}
             },
             _ if msg >= 0xc000 && msg == taskbar_id() => post(TRAY_CREATED),
@@ -176,6 +172,7 @@ struct App {
     share: Option<localsend::LocalSendWorker>,
     share_snap: localsend::ShareSnapshot,
     receiver: Option<localsend::receive::Receiver>,
+    inbox: Option<localsend::receive::paired::Inbox>,
     receive_state: Option<localsend::receive::Status>,
     timer_picker: TimerPicker,
     timer_focus: bool,
@@ -237,23 +234,27 @@ impl App {
         }
         #[cfg(feature = "metrics")]
         self.trace.frame(now, shape, self.animating());
+        self.sync_update_pill();
         Ok(())
+    }
+
+    fn sync_update_pill(&mut self) {
+        if self.visible
+            && let Some(pill) = &mut self.updates.pill
+            && !pill.sync(
+                self.window,
+                &self.painter,
+                &self.options,
+                self.motion.reduced,
+            )
+        {
+            self.updates.pill = None;
+        }
     }
 
     fn refresh(&mut self) -> Result<()> {
         unsafe {
-            let mut animation = BOOL(1);
-            let _ = SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                Some((&raw mut animation).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
-            let reduced = match self.options.reduced {
-                prefs::Reduced::System => !animation.as_bool(),
-                prefs::Reduced::On => true,
-                prefs::Reduced::Off => false,
-            };
+            let reduced = reduced_motion(&self.options);
             if self.motion.reduced != reduced {
                 self.motion.reduced = reduced;
                 if reduced {
@@ -336,7 +337,13 @@ impl App {
             || over;
         // Alerts have their own lifetime. Do not add the pointer's collapse
         // delay or cut off a level indicator during repeated adjustments.
-        let showing_alert = self.alert.is_some() && self.drag == transfer::DropZone::None;
+        let showing_alert = (self.alert.is_some()
+            || self
+                .updates
+                .pill
+                .as_ref()
+                .is_some_and(updates::Pill::visible))
+            && self.drag == transfer::DropZone::None;
         let retiring = self.retiring_alert();
         match self.edge_exit.poll(
             ticks(),
@@ -460,6 +467,9 @@ impl App {
                 }
                 let _ = ShowWindow(self.window, SW_HIDE);
                 let _ = ShowWindow(self.shade, SW_HIDE);
+                if let Some(pill) = &mut self.updates.pill {
+                    pill.hide();
+                }
                 let _ = KillTimer(Some(self.window), COLLAPSE);
             }
         }
@@ -1096,7 +1106,9 @@ impl App {
         if !f.tray {
             self.tray.clear();
         }
-        if o.hidden || !(f.tray && o.wifi_transfer) {
+        let inbox_changed =
+            localsend::receive::paired::Inbox::configure(&mut self.inbox, self.window, o);
+        if o.hidden || !(f.tray && o.wifi_transfer) || (inbox_changed && self.receiver.is_none()) {
             self.receiver = None;
             self.receive_state = None;
         }
@@ -1172,17 +1184,28 @@ impl App {
     }
     fn receive_changed(&mut self) -> Result<()> {
         use localsend::receive::Status;
-        let Some(rx) = &self.receiver else {
+        let manual = self.receiver.as_ref().map(|rx| rx.read());
+        let busy = matches!(manual, Some(Status::Offer { .. } | Status::Saving { .. }));
+        let phone = self
+            .inbox
+            .as_ref()
+            .filter(|_| !busy)
+            .and_then(|i| i.take_status());
+        let direct = phone.is_some();
+        let Some(state) = phone.or(manual) else {
             return Ok(());
         };
-        let state = rx.read();
-        if !state.active() {
+        if (direct || !state.active()) && self.receiver.is_some() {
             self.receiver = None;
             if self.options.wifi_passive || !self.send_queue.is_empty() {
                 self.discover_phones();
             }
         }
-        let offer = matches!(state, Status::Offer { .. });
+        let offer = matches!(state, Status::Offer { .. })
+            || (direct
+                && matches!(state, Status::Saving { .. } | Status::Done { .. })
+                && !matches!(self.receive_state, Some(Status::Saving { .. }))
+                && self.receive_state.as_ref() != Some(&state));
         self.receive_state = (!matches!(state, Status::Stopped)).then_some(state);
         if offer && self.drag == transfer::DropZone::None && !self.options.hidden {
             self.close_picker();
@@ -1413,6 +1436,13 @@ impl App {
                 }
             }
             StopReceiving | ShowReceived => {
+                if self.receiver.is_none()
+                    && action == StopReceiving
+                    && self.receiving()
+                    && let Some(inbox) = &self.inbox
+                {
+                    inbox.cancel();
+                }
                 if action == ShowReceived
                     && let Some(localsend::receive::Status::Done { last, .. }) = &self.receive_state
                 {
@@ -1423,6 +1453,7 @@ impl App {
                 if self.options.wifi_passive || !self.send_queue.is_empty() {
                     self.discover_phones();
                 }
+                self.receive_changed()?;
                 self.check_pointer();
             }
             Dismiss => {
@@ -1467,7 +1498,7 @@ impl App {
                 }
             }
             File(i) => {
-                if let Some(Item::File(p)) = self.tray.get(i) {
+                if let Some(p) = self.tray.get(i).and_then(Item::file_path) {
                     transfer::reveal(p);
                 }
             }
@@ -1656,6 +1687,9 @@ impl App {
             }
         }
         if self.options.check_updates != previous_checks {
+            if !self.options.check_updates {
+                self.updates.pill = None;
+            }
             updates::Updater::schedule(self.window, self.options.check_updates);
         }
         self.settings
@@ -1768,6 +1802,20 @@ impl App {
     }
 
     fn handle(&mut self, msg: &MSG) -> Result<()> {
+        if let Some(pill) = &mut self.updates.pill
+            && pill.owns(msg)
+        {
+            if !pill.handle(
+                msg,
+                self.window,
+                &self.painter,
+                &self.options,
+                self.motion.reduced,
+            ) {
+                self.updates.pill = None;
+            }
+            return Ok(());
+        }
         if msg.hwnd == self.edge && msg.message == WM_MOUSEMOVE {
             return self.reveal_edge();
         }
@@ -1818,6 +1866,9 @@ impl App {
             localsend::CHANGED => self.share_changed()?,
             localsend::receive::CHANGED => self.receive_changed()?,
             SUSPEND => {
+                if let Some(inbox) = &self.inbox {
+                    inbox.cancel();
+                }
                 self.receiver = None;
                 self.receive_state = None;
                 if let Some(worker) = &mut self.share {
@@ -1984,12 +2035,21 @@ impl App {
             }
             WM_TIMER if msg.wParam.0 == updates::POLL => {
                 self.updates
-                    .poll(self.window, &self.shell, self.options.check_updates, || {
+                    .poll(self.window, self.options.check_updates, || {
                         self.share
                             .as_ref()
                             .is_some_and(|s| s.read().state.is_active() || s.receiving())
                             || self.receiver.as_ref().is_some_and(|r| r.read().active())
+                            || self
+                                .inbox
+                                .as_ref()
+                                .and_then(|inbox| inbox.status())
+                                .is_some_and(|s| s.active())
                     });
+                if self.updates.pill.is_some() {
+                    self.reveal_edge()?;
+                    self.sync_update_pill();
+                }
             }
             WM_TIMER if msg.wParam.0 == EDGE_TIMER => self.check_edge()?,
             WM_TIMER if msg.wParam.0 == POPUP_TIMER => self.replace_level_popup(false),
@@ -2210,6 +2270,7 @@ fn run() -> Result<Option<updates::Installer>> {
             share: None,
             share_snap: Default::default(),
             receiver: None,
+            inbox: None,
             receive_state: None,
             timer_picker: TimerPicker::Closed,
             timer_focus: false,
@@ -2246,14 +2307,41 @@ fn owns_message(window: HWND, msg: &MSG) -> bool {
     msg.hwnd == window && (msg.message != WM_TIMER || msg.lParam.0 == 0)
 }
 
+fn reduced_motion(options: &Options) -> bool {
+    match options.reduced {
+        prefs::Reduced::System => unsafe {
+            let mut animation = BOOL(1);
+            let _ = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&raw mut animation).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+            !animation.as_bool()
+        },
+        prefs::Reduced::On => true,
+        prefs::Reduced::Off => false,
+    }
+}
+
 fn main() {
-    // Reuse the running tray icon without changing its updater state.
+    match std::env::args().nth(1).as_deref() {
+        Some("--sync-login") => return prefs::startup::sync(!prefs::login()),
+        Some("--remove-login") => return prefs::startup::sync(true),
+        _ => {}
+    }
+    if std::env::args().any(|arg| arg == "--login")
+        && (!prefs::startup::allowed() || !prefs::startup::first_launch())
+    {
+        return;
+    }
+    // The local preview also works with an older copy already running.
     if std::env::args().any(|arg| arg == "--preview-update") {
         unsafe {
-            if !FindWindowW(CLASS, PCWSTR::null()).is_ok_and(Shell::preview_update) {
+            if !FindWindowW(CLASS, PCWSTR::null()).is_ok_and(updates::Pill::preview) {
                 let _ = MessageBoxW(
                     None,
-                    w!("Open WinIsland first, then try the notification preview again."),
+                    w!("Show the WinIsland notch, then try the update preview again."),
                     w!("WinIsland updates"),
                     MB_OK | MB_ICONINFORMATION,
                 );

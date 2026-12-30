@@ -1,6 +1,6 @@
 # WinIsland
 
-WinIsland puts media controls, focus timers, system indicators and a file tray at the top of your Windows desktop. You can use the island without a phone. Pair the optional Android app to send files from the island to your phone.
+WinIsland puts media controls, focus timers, system indicators and a file tray at the top of your Windows desktop. Pair the optional Android app to send files in either direction over Wi-Fi.
 
 **[Windows x64 installer](https://github.com/mehrab3d/WinIsland/releases/latest/download/WinIsland-Setup.exe)** · **[Android 10+ APK](https://github.com/mehrab3d/WinIsland/releases/latest/download/WinIsland-Receiver.apk)** · [Release notes](https://github.com/mehrab3d/WinIsland/releases/latest)
 
@@ -8,9 +8,15 @@ WinIsland puts media controls, focus timers, system indicators and a file tray a
 
 1. Finish any transfers and quit any running WinIsland or Companion from its system tray menu.
 2. Run `WinIsland-Setup.exe`. It installs for your Windows account. Click the tray icon to open Settings.
-3. If you already have the original Android receiver, install `WinIsland-Receiver.apk` over it once to enable update checks. Keep the original app installed to preserve your pairing.
+3. Install `WinIsland-Receiver.apk` over your existing Android app to keep your pairing. Direct sharing from Android requires **v0.3.2 or later on both devices**.
+
+Turn on **Launch at login** once to start the island automatically. Setup preserves that choice on upgrade. WinIsland uses a per-user sign-in task with no added delay and keeps a Windows startup entry as a fallback. Quitting from the system tray stops the app until you open it again or sign in again.
 
 Setup prefers your existing Companion settings and PC identity. If you used the older LocalSend edition, your preferences carry over and you'll need to pair the phone before sending. You can still use Receive on Windows with a compatible [LocalSend](https://github.com/localsend/protocol) sender.
+
+## Keep a browser image in the file tray
+
+Drag the picture itself onto **File tray** on the left side of the island. When the browser provides image data, WinIsland keeps a temporary image file that you can drag into File Explorer. Copy it out before clearing the tray, letting the item expire or quitting. The tray accepts images up to 40 MiB. If the browser only shares a link, WinIsland keeps the link when text drops are enabled.
 
 ## Connect a phone
 
@@ -18,7 +24,13 @@ Setup prefers your existing Companion settings and PC identity. If you used the 
 2. **Download APK** opens the latest GitHub download in your phone camera. Skip this code if you have the current app.
 3. **Pair phone** works with **Scan QR code** inside the Android app. Compare the code on both screens, then tap **Pair and receive**. You can also enter the 16 characters manually and tap **Start receiving**.
 4. Keep the QR window open until Windows asks for confirmation. Check that the **Island XXXXXX** name matches your phone, then confirm.
-5. Drop files onto **Send** and choose your paired phone. Android saves files automatically to **Downloads/WinIsland**. Dropping onto **File tray** keeps items on your PC. If you try to send before pairing, click the prompt to open Phone connection.
+
+### Send files
+
+- **Phone to PC** — Select one or more files in another Android app, choose **Share → WinIsland**, check the PC name and tap **Send**. You can also use **Send files to PC** inside WinIsland. Windows saves the files to **Downloads/WinIsland** without a Receive click. LocalSend is optional.
+- **PC to phone** — Drop files onto **Send** and choose your paired phone. Android saves files to **Downloads/WinIsland**.
+
+Keep WinIsland running on the PC with File tray and Wi-Fi transfers enabled. **Settings → Phone connection → Auto-receive from paired phone** is on by default. Only the paired phone can send this way. The separate **Receive** action for LocalSend senders still asks for approval.
 
 Tap the **WinIsland** Quick Settings tile to pause or resume receiving. **Off · Paused** means the receiver is stopped. **On · No Wi-Fi** means it will reconnect when Wi-Fi returns. Wait for **On · Ready** before sending. You can also pause from the notification or the app.
 
@@ -26,18 +38,18 @@ If transfers only arrive while the app is open, tap **Allow background use** in 
 
 To change PCs, use **Forget PC** on the phone. To remove the phone from Windows, use **Disconnect** in Phone connection.
 
-Pairing uses local network discovery and certificate verification. The phone accepts one PC at a time. If it doesn't appear, check that it says **Ready to receive**, both devices are on the same private IPv4 subnet and the network allows multicast. Guest Wi-Fi may isolate devices. Discovery uses UDP 53317 and the receiver uses HTTPS on TCP 53318. Keep these ports local to your network.
+Pairing uses local network discovery and certificate verification. The phone accepts one PC at a time. If it doesn't appear, check that it says **Ready to receive**, both devices are on the same private IPv4 subnet and the network allows multicast. Guest Wi-Fi may isolate devices. The Android receiver uses UDP 53317 for discovery and TCP 53318 for HTTPS. Direct shares to Windows use UDP and TCP 53319. Keep these ports local to your network.
 
 ## Updates
 
 Both apps can check GitHub daily. Downloads and installation require your approval. Files and pairing details stay on your devices. Local transfers work without an internet connection.
 
-- **Windows** — click an update notification or choose **Check for updates** from the tray. Use **Check automatically** to turn background checks on or off. Setup is unsigned and Windows may show a warning.
+- **Windows** — when an automatic check finds a new version, an **Update available** pill appears below the notch for 15 seconds. Click the pill to review the download or **×** to dismiss it. The update stays available in the tray. Use **Check for updates** to check manually and **Check automatically** to turn background checks on or off. Setup is unsigned and Windows may show a warning.
 - **Android** — scroll down to **Check for updates** or **Check daily for updates**. Android may ask you to allow installations from WinIsland. You can turn this permission off after updating. The release APK has debugging disabled and retains the original development signing certificate for in-place upgrades.
 
 Download only from this repository. Both updaters check the file size and SHA-256 digest published by GitHub. Android also checks the app ID, version and signer before offering installation.
 
-To preview a Windows update notification, keep WinIsland running and run `WinIsland.exe --preview-update` from the installation folder. For a local release build, double-click `Preview update.cmd` in the repository. The preview uses the running app's tray icon. Clicking it checks for real updates. Windows notification settings and Do Not Disturb still apply.
+To try the pill, keep the notch visible and run `WinIsland.exe --preview-update` from the installation folder. For a local release build, double-click `Preview update.cmd` in the repository. The pill says **Preview** in place of a version number. Clicking it opens the running app's normal update check. No test release is published.
 
 ## Build
 

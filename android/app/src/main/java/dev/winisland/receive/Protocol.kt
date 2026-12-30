@@ -12,7 +12,7 @@ import java.util.UUID
 internal const val PORT = 53318
 internal const val DISCOVERY = 53317
 internal const val GROUP = "224.0.0.167"
-private const val BASE = "/api/localsend/v2/"
+internal const val BASE = "/api/localsend/v2/"
 internal data class Item(val name: String, val size: Long, val token: String = UUID.randomUUID().toString())
 internal class Rejected(val status: Int, message: String) : Exception(message)
 private fun checkRequest(ok: Boolean, status: Int = 400, message: String = "Invalid request") {

@@ -1,8 +1,10 @@
 //! Network and file work stays off the overlay thread. Poll only while a
 //! worker is running so nested Win32 menus can't consume a completion message.
 mod github;
-use crate::{shell::Shell, transfer};
+mod pill;
+use crate::transfer;
 use github::{CURRENT, Update};
+pub use pill::Pill;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -137,6 +139,7 @@ pub struct Updater {
     manual: bool,
     downloading: bool,
     available: Option<Update>,
+    pub pill: Option<Pill>,
     pub install: Option<Installer>,
 }
 
@@ -197,6 +200,7 @@ impl Updater {
     }
 
     pub fn request(&mut self, window: HWND) {
+        self.pill = None;
         if self.worker.is_some() {
             self.manual = true;
             return;
@@ -216,7 +220,7 @@ impl Updater {
         }
     }
 
-    pub fn poll(&mut self, window: HWND, shell: &Shell, enabled: bool, busy: impl Fn() -> bool) {
+    pub fn poll(&mut self, window: HWND, enabled: bool, busy: impl Fn() -> bool) {
         if !self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
             return;
         }
@@ -235,15 +239,19 @@ impl Updater {
         }
         match result {
             Ok(Response::Checked(None)) => {
+                self.pill = None;
                 self.available = None;
                 if self.manual {
                     info(window, &format!("WinIsland v{CURRENT} is up to date."));
                 }
             }
             Ok(Response::Checked(Some(update))) => {
-                let prompt = self.manual || !shell.update_notice(&update.tag);
+                // Keep the download available in the tray after the pill closes.
+                if !self.manual {
+                    self.pill = Pill::new(&update.tag).ok();
+                }
                 self.available = Some(update);
-                if prompt {
+                if self.manual {
                     self.request(window);
                 }
             }

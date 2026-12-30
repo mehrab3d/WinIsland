@@ -41,16 +41,30 @@ impl DropZone {
 }
 const MAX_IMAGE: usize = 40 * 1024 * 1024;
 const MAX_TEXT: usize = 256 * 1024;
+mod browser;
 #[derive(Clone, PartialEq, Debug)]
 pub enum Item {
     File(PathBuf),
+    Browser(Arc<browser::ImageFile>),
     Text(String),
     Image(Arc<[u8]>),
 }
 impl Item {
+    pub fn file_path(&self) -> Option<&Path> {
+        match self {
+            Self::Browser(image) => Some(&image.path),
+            Self::File(path) => Some(path),
+            _ => None,
+        }
+    }
     pub fn label(&self) -> String {
         match self {
-            Self::File(p) => p.file_name().unwrap_or_default().to_string_lossy().into(),
+            Self::File(_) | Self::Browser(_) => self
+                .file_path()
+                .and_then(Path::file_name)
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
             Self::Text(t) => t
                 .lines()
                 .next()
@@ -64,6 +78,7 @@ impl Item {
     pub fn size(&self) -> usize {
         match self {
             Self::File(_) => 0,
+            Self::Browser(image) => image.size,
             Self::Text(s) => s.len(),
             Self::Image(b) => b.len(),
         }
@@ -71,6 +86,7 @@ impl Item {
     fn data(&self) -> Result<IDataObject> {
         unsafe {
             match self {
+                Self::Browser(image) => Self::File(image.path.clone()).data(),
                 Self::File(p) => {
                     if !p.exists() {
                         return Err(Error::from_hresult(E_FAIL));
@@ -108,8 +124,12 @@ fn fmt(cf: CLIPBOARD_FORMAT) -> FORMATETC {
     }
 }
 fn object(cf: CLIPBOARD_FORMAT, bytes: &[u8]) -> Result<IDataObject> {
+    let data: IDataObject = unsafe { SHCreateDataObject(None, None, None)? };
+    add_bytes(&data, fmt(cf), bytes)?;
+    Ok(data)
+}
+fn add_bytes(data: &IDataObject, spec: FORMATETC, bytes: &[u8]) -> Result<()> {
     unsafe {
-        let data: IDataObject = SHCreateDataObject(None, None, None)?;
         let block = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len())?;
         let dst = GlobalLock(block);
         if dst.is_null() {
@@ -123,11 +143,11 @@ fn object(cf: CLIPBOARD_FORMAT, bytes: &[u8]) -> Result<IDataObject> {
             u: STGMEDIUM_0 { hGlobal: block },
             ..Default::default()
         };
-        if let Err(e) = data.SetData(&fmt(cf), &medium, true) {
+        if let Err(e) = data.SetData(&spec, &medium, true) {
             let _ = GlobalFree(Some(block));
             return Err(e);
         }
-        Ok(data)
+        Ok(())
     }
 }
 fn bytes(handle: HGLOBAL, max: usize) -> Option<Vec<u8>> {
@@ -214,6 +234,11 @@ impl Rules {
 }
 fn extract(obj: &IDataObject, rules: Rules) -> Vec<Item> {
     unsafe {
+        if rules.images
+            && let Some(image) = browser::extract(obj)
+        {
+            return vec![image];
+        }
         for cf in rules.formats() {
             let Ok(mut medium) = obj.GetData(&fmt(cf)) else {
                 continue;
@@ -236,7 +261,13 @@ fn extract(obj: &IDataObject, rules: Rules) -> Vec<Item> {
                         }
                     }
                 } else if let Some(item) = decode(cf, h) {
-                    result.push(item);
+                    if let Item::Image(dib) = &item
+                        && let Some(file) = browser::bitmap(dib)
+                    {
+                        result.push(file);
+                    } else {
+                        result.push(item);
+                    }
                 }
             }
             ReleaseStgMedium(&mut medium);
@@ -304,9 +335,11 @@ impl IDropTarget_Impl for Target_Impl {
         out: *mut DROPEFFECT,
     ) -> Result<()> {
         let ok = data.as_ref().is_some_and(|d| {
-            self.rules
-                .formats()
-                .any(|cf| unsafe { d.QueryGetData(&fmt(cf)).is_ok() })
+            (self.rules.images && browser::offered(d))
+                || self
+                    .rules
+                    .formats()
+                    .any(|cf| unsafe { d.QueryGetData(&fmt(cf)).is_ok() })
         });
         self.accept.store(ok, std::sync::atomic::Ordering::Relaxed);
         self.effect(out);

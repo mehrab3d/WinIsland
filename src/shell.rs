@@ -603,40 +603,6 @@ impl Shell {
             let _ = Shell_NotifyIconW(NIM_ADD, &self.data);
         }
     }
-
-    pub fn update_notice(&self, tag: &str) -> bool {
-        Self::notify_update(
-            self.data.hWnd,
-            &format!("WinIsland {tag} is available"),
-            "Click to review the update and download it from GitHub.",
-        )
-    }
-
-    pub fn preview_update(window: HWND) -> bool {
-        Self::notify_update(
-            window,
-            "WinIsland update available (test)",
-            "This is a preview. Click to check for real updates.",
-        )
-    }
-
-    fn notify_update(window: HWND, title: &str, body: &str) -> bool {
-        let mut data = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: window,
-            uID: TRAY_ICON_ID,
-            uFlags: NIF_INFO,
-            dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
-            ..Default::default()
-        };
-        for (dst, src) in data.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
-            *dst = src;
-        }
-        for (dst, src) in data.szInfo.iter_mut().zip(body.encode_utf16()) {
-            *dst = src;
-        }
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() }
-    }
 }
 
 impl Drop for Shell {

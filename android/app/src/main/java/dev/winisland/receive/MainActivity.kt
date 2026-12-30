@@ -23,15 +23,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
-private val bg = Color.rgb(11,13,16)
-private val panel = Color.rgb(25,29,34)
-private val subtle = Color.rgb(165,174,185)
-private val mint = Color.rgb(149,233,208)
-private val white = Color.rgb(247,249,250)
-private fun Context.dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+internal val bg = Color.rgb(11,13,16)
+internal val panel = Color.rgb(25,29,34)
+internal val subtle = Color.rgb(165,174,185)
+internal val mint = Color.rgb(149,233,208)
+internal val white = Color.rgb(247,249,250)
+internal fun Context.dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
 
 // The island and its two eyes mirror the desktop overlay.
-private class IslandMark @JvmOverloads constructor(context: Context, val ready: Boolean = true) : View(context) {
+internal class IslandMark @JvmOverloads constructor(context: Context, val ready: Boolean = true) : View(context) {
     private val brush = Paint(Paint.ANTI_ALIAS_FLAG)
     override fun onDraw(canvas: Canvas) {
         val s = minOf(width/310f,height/142f)
@@ -53,6 +53,11 @@ private class IslandMark @JvmOverloads constructor(context: Context, val ready: 
 }
 
 class MainActivity : ComponentActivity() {
+    private val pick = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) startActivity(Intent(this, ShareActivity::class.java)
+            .setAction(Intent.ACTION_SEND_MULTIPLE).setType("*/*")
+            .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris)))
+    }
     private val scanner = registerForActivityResult(ScanContract()) { result ->
         val text = result.contents ?: return@registerForActivityResult
         val fingerprint = pairingFingerprint(text)
@@ -164,8 +169,8 @@ class MainActivity : ComponentActivity() {
     }
 
     @Suppress("DEPRECATION")
-    override fun onCreate(b: Bundle?) {
-        super.onCreate(b)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
         val scroll = ScrollView(this).apply {
             isFillViewport = true
@@ -184,7 +189,7 @@ class MainActivity : ComponentActivity() {
         setContentView(scroll)
         render()
         Updates.schedule(this)
-        if (intent.action == REVIEW && b == null) checkUpdates()
+        if (intent.action == REVIEW && savedInstanceState == null) checkUpdates()
     }
 
     override fun onStart() {
@@ -353,6 +358,8 @@ class MainActivity : ComponentActivity() {
         button(if (active) "Pause receiving" else "Resume receiving",21,!active) {
             if (receiver.state.active) setReceiving(false) else startReceiver()
         }
+        button("Send files to PC",12,active) { pick.launch(arrayOf("*/*")) }
+        label("Or select files in another app and tap Share → WinIsland.",14,subtle,9,center = true)
         val last = settings.getString("last",null)
         if (last != null) card {
             label("LAST RECEIVED",12,mint,bold = true).letterSpacing = .1f
@@ -412,7 +419,7 @@ class MainActivity : ComponentActivity() {
                     .setNegativeButton("Cancel",null).setPositiveButton("Forget") { _,_ ->
                         synchronized(settings) {
                             setReceiving(false)
-                            settings.edit().remove("pin").remove("pc").apply()
+                            settings.edit().remove("pin").remove("pc").remove("pcAddress").apply()
                         }
                     }.show()
             }

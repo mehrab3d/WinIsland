@@ -18,10 +18,12 @@ use windows::{
 };
 use windows_numerics::Vector2;
 mod shadow;
+mod update;
 use crate::{
     transition::{Layout, MAX_HEIGHT, Panel, Scene},
     view::{self, Action, HEADER_HEIGHT, ITEM_HEIGHT, Indicator, Line, ROW_HEIGHT},
 };
+pub use update::{PillFrame, PillHit};
 
 pub fn work_area() -> RECT {
     let mut area = RECT::default();
@@ -786,13 +788,13 @@ impl Painter {
         let boxes = [
             (
                 rect(left + pad, top, left + pad + half, bottom),
-                "Files Tray",
+                "File tray",
                 zone == crate::transfer::DropZone::Tray,
                 true,
             ),
             (
                 rect(left + pad + half + gap, top, left + w - pad, bottom),
-                "LocalSend",
+                "Send",
                 zone == crate::transfer::DropZone::Send,
                 false,
             ),

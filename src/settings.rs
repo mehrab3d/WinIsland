@@ -98,6 +98,7 @@ pub const HEADPHONES: usize = 559;
 pub const WIFI_TRANSFER: usize = 560;
 pub const WIFI_PASSIVE: usize = 561;
 pub const WIFI_ALIAS: usize = 562;
+pub const WIFI_AUTO: usize = 563;
 const SWATCH: usize = 570;
 const PICK: usize = SWATCH + PRESETS.len();
 const FIELD: usize = 580;
@@ -616,6 +617,13 @@ fn rows(page: usize, o: &Options, m: &Model) -> Vec<Row> {
                 o.features.tray,
             ),
             Row::toggle(
+                WIFI_AUTO,
+                "Auto-receive from paired phone",
+                "Save shares to Downloads / WinIsland without asking.",
+                o.wifi_auto,
+                o.features.tray && o.wifi_transfer,
+            ),
+            Row::toggle(
                 WIFI_PASSIVE,
                 "Find phone in the background",
                 "Keep listening for a paired phone on your network.",
@@ -869,6 +877,7 @@ pub fn change(page: usize, id: usize, index: usize, o: &mut Options) {
             11 => {
                 o.wifi_transfer = d.wifi_transfer;
                 o.wifi_passive = d.wifi_passive;
+                o.wifi_auto = d.wifi_auto;
                 o.wifi_alias = d.wifi_alias;
             }
             7 => {
@@ -1029,6 +1038,7 @@ pub fn change(page: usize, id: usize, index: usize, o: &mut Options) {
         HEADPHONES => o.headphones = !o.headphones,
         WIFI_TRANSFER => o.wifi_transfer = !o.wifi_transfer,
         WIFI_PASSIVE => o.wifi_passive = !o.wifi_passive,
+        WIFI_AUTO => o.wifi_auto = !o.wifi_auto,
         WIFI_ALIAS => {
             if let Some(v) = ["WinIsland PC", "Windows PC", "My PC", "Laptop"].get(index) {
                 o.wifi_alias = (*v).into();

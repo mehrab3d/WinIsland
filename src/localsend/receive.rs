@@ -8,6 +8,7 @@ use windows::{
     core::HSTRING,
 };
 mod http;
+pub mod paired;
 #[cfg(test)]
 mod tests;
 use http::{param, read_body};
@@ -122,6 +123,7 @@ struct State {
     batch: Option<Batch>,
 }
 pub(super) struct Session {
+    paired: bool,
     folder: PathBuf,
     hwnd: usize,
     state: Mutex<State>,
@@ -167,6 +169,7 @@ impl LocalSendWorker {
 impl Session {
     fn new(hwnd: usize, folder: PathBuf) -> Self {
         Self {
+            paired: false,
             hwnd,
             folder,
             decision: Condvar::new(),
@@ -216,6 +219,9 @@ impl Session {
     }
     fn poll(&self) -> bool {
         let mut s = self.lock();
+        if self.paired && matches!(s.status, Status::Ready(_)) {
+            return true;
+        }
         if s.status.active() && Instant::now() >= s.deadline {
             s.status = Status::Error("Timed out");
             s.batch = None;
@@ -270,6 +276,20 @@ impl Session {
         let mut s = self.lock();
         if !matches!(s.status, Status::Ready(_)) {
             return Err(409);
+        }
+        // Only the separate listener requiring the saved phone's TLS certificate
+        // creates paired sessions. An alias or fingerprint in JSON proves nothing.
+        if self.paired {
+            s.status = Status::Saving {
+                count,
+                finished: 0,
+                bytes: 0,
+                total,
+            };
+            s.deadline = Instant::now() + IDLE;
+            s.batch = Some(batch);
+            self.changed();
+            return serde_json::to_vec(&response).map_err(|_| 500);
         }
         let sender = incoming
             .info
@@ -402,7 +422,7 @@ fn unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(c,'\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')
 }
-fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     if name.trim().is_empty()
         || name.encode_utf16().count() > 230
         || name.ends_with(['.', ' '])
