@@ -91,16 +91,31 @@ pub(super) fn render(
             *slot = Some(Canvas::new()?);
         }
         let c = slot.as_ref().unwrap();
-        let dpi = 96. * SCALE.get();
+        let scale = if matches!(id, update::PANEL | update::LATER | update::UPDATE) {
+            update::DPI_SCALE.get()
+        } else {
+            SCALE.get()
+        };
+        let dpi = 96. * scale;
         c.target.SetDpi(dpi, dpi);
         c.target.BindDC(dc, &r)?;
         c.target.BeginDraw();
-        let width = (r.right - r.left) as f32 / SCALE.get();
-        let height = (r.bottom - r.top) as f32 / SCALE.get();
+        let width = (r.right - r.left) as f32 / scale;
+        let height = (r.bottom - r.top) as f32 / scale;
         if id == 0 {
             c.panel();
+        } else if id == update::PANEL {
+            c.update_panel(width, height);
         } else {
-            c.control(id, width, height, focus, hot, pressed);
+            c.control(id, width, height, focus, hot || pressed, pressed);
+            if pressed && !matches!(id, FIELD | HUE) {
+                c.stroke(
+                    [1., 1., width - 2., height - 2.],
+                    9.,
+                    ACCENT.get().foreground(),
+                    2.,
+                );
+            }
         }
         let result = c.target.EndDraw(None, None);
         if result.is_err() {
@@ -249,6 +264,37 @@ impl Canvas {
             [73., 40., 132., 20.],
             MUTED,
             Small,
+            false,
+        );
+    }
+    fn update_panel(&self, width: f32, height: f32) {
+        let tint = ACCENT.get().foreground();
+        self.clear(BG);
+        self.stroke([0.5, 0.5, width - 1., height - 1.], 9., EDGE, 1.);
+        self.fill([24., 22., 40., 40.], 12., blend(BG, tint, 0.14));
+        self.text("\u{e896}", [24., 22., 40., 40.], tint, Icon, true);
+        self.text("Update WinIsland?", [78., 22., 318., 39.], FG, Title, false);
+        update::TAG.with_borrow(|tag| {
+            self.text(
+                &format!("v{}  →  {tag}", env!("CARGO_PKG_VERSION")),
+                [24., 72., 372., 22.],
+                tint,
+                Label,
+                false,
+            )
+        });
+        self.text(
+            "Download the installer from GitHub now. You’ll be",
+            [24., 96., 372., 20.],
+            MUTED,
+            Normal,
+            false,
+        );
+        self.text(
+            "asked before Setup opens.",
+            [24., 116., 372., 20.],
+            MUTED,
+            Normal,
             false,
         );
     }
@@ -485,7 +531,35 @@ impl Canvas {
         let full = [0., 0., w, h];
         let hover = if pressed { 0x414450 } else { 0x2b2d35 };
         let mid = h * 0.5;
-        if (NAV..NAV + PAGES.len()).contains(&id) {
+        if matches!(id, update::LATER | update::UPDATE) {
+            let primary = id == update::UPDATE;
+            self.clear(BG);
+            let color = if primary {
+                blend(
+                    tint,
+                    BG,
+                    if pressed {
+                        0.32
+                    } else if hot {
+                        0.12
+                    } else {
+                        0.
+                    },
+                )
+            } else if hot {
+                hover
+            } else {
+                BUTTON
+            };
+            self.fill(full, 10., color);
+            self.text(
+                if primary { "Update" } else { "Later" },
+                full,
+                if primary { BG } else { FG },
+                Label,
+                true,
+            );
+        } else if (NAV..NAV + PAGES.len()).contains(&id) {
             self.clear(RAIL);
             let (title, glyph) = PAGES[id - NAV];
             let active = PAGE.get() + NAV == id;
@@ -729,7 +803,11 @@ impl Canvas {
             self.stroke(
                 [2., 2., w - 4., h - 4.],
                 9.,
-                if id == APPLY { BG } else { tint },
+                if matches!(id, APPLY | update::UPDATE) {
+                    BG
+                } else {
+                    tint
+                },
                 1.5,
             );
         }

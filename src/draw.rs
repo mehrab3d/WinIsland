@@ -152,6 +152,7 @@ pub struct Painter {
     shadow: shadow::Shadow,
     pub area: RECT,
     pub scene: Scene,
+    pub press: Option<(usize, crate::view::Action, f32)>,
 }
 
 impl Painter {
@@ -216,6 +217,7 @@ impl Painter {
                 shadow: shadow::Shadow::new(scale, 360.)?,
                 area: work_area(),
                 scene: Scene::default(),
+                press: None,
             })
         }
     }
@@ -983,6 +985,26 @@ impl Painter {
             }
         }
         if !scene.exiting()
+            && let Some((index, action, strength)) = self.press
+            && let Some(r) = scene.view.regions(layout).get(index)
+            && r.action == action
+            && r.w > 2.
+            && r.h > 2.
+            && (r.y + r.h <= h + 2. || v.card.is_some())
+        {
+            let outline = round(
+                rect(r.x + 1., r.y + 1., r.x + r.w - 1., r.y + r.h - 1.),
+                12.,
+            );
+            unsafe {
+                self.color(v.accent, a * strength * 0.29);
+                self.target.FillRoundedRectangle(&outline, &self.ink);
+                self.color(v.accent, a * strength);
+                self.target
+                    .DrawRoundedRectangle(&outline, &self.ink, 1.6, None);
+            }
+        }
+        if !scene.exiting()
             && let Some(index) = scene.view.focus
             && let Some(r) = scene.view.regions(layout).get(index)
             && (r.y + r.h <= h + 2. || v.card.is_some())
@@ -1567,6 +1589,164 @@ mod tests {
         v
     }
     #[test]
+    fn render_update_prompt() -> Result<()> {
+        use crate::settings::update::Prompt;
+        let prompt = Prompt::new("v0.4.0")?;
+        let hwnd = prompt.handle();
+        let mut r = RECT::default();
+        unsafe {
+            GetClientRect(hwnd, &mut r)?;
+            let surface = Surface::sized(r.right, r.bottom)?;
+            let dc = surface.dc;
+            let render = |h| {
+                let _ = SendMessageW(h, WM_PRINTCLIENT, Some(WPARAM(dc.0 as _)), None);
+                let _ = GdiFlush();
+            };
+            render(hwnd);
+            for name in [w!("Later"), w!("Update")] {
+                let button = FindWindowExW(Some(hwnd), None, w!("BUTTON"), name)?;
+                let mut bounds = RECT::default();
+                GetWindowRect(button, &mut bounds)?;
+                let mut pt = POINT {
+                    x: bounds.left,
+                    y: bounds.top,
+                };
+                assert!(ScreenToClient(hwnd, &mut pt).as_bool());
+                assert!(
+                    pt.x >= 0
+                        && pt.y >= 0
+                        && pt.x + bounds.right - bounds.left <= r.right
+                        && pt.y + bounds.bottom - bounds.top <= r.bottom
+                );
+                let _ = SetViewportOrgEx(dc, pt.x, pt.y, None);
+                render(button);
+            }
+            if let Ok(root) = std::env::var("WINISLAND_CAPTURE_DIR") {
+                let bytes = std::slice::from_raw_parts(
+                    surface.pixels.cast::<u8>(),
+                    (r.right * r.bottom * 4) as usize,
+                );
+                std::fs::write(
+                    format!("{root}/prompt-{}-{}.bgra", r.right, r.bottom),
+                    bytes,
+                )
+                .unwrap();
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn completed_files_and_press_feedback_at_each_scale() -> Result<()> {
+        use crate::localsend::receive::Status;
+        use crate::view::{Action, Alert, TimerPicker};
+        let name = std::path::PathBuf::from("Presentation notes.pdf");
+        let eyes = Eyes::default();
+        for dpi in [96, 120, 144, 192] {
+            let mut p = Painter::new(dpi)?;
+            for width in [300, 380] {
+                for (kind, action) in [
+                    ("download", Action::KeepDownload),
+                    ("received", Action::KeepReceived),
+                    ("batch", Action::KeepReceived),
+                    ("sent", Action::DragCard),
+                ] {
+                    let options = crate::prefs::Options {
+                        width,
+                        open_file: true,
+                        ..Default::default()
+                    };
+                    let alert = match kind {
+                        "download" => Some(Alert::Ready(name.clone())),
+                        "sent" => Some(Alert::ShareDone(
+                            "Phone".into(),
+                            1,
+                            vec![crate::Item::File(name.clone())],
+                        )),
+                        _ => None,
+                    };
+                    let open = alert.is_none();
+                    let mut v = View::build(view::Content {
+                        audio: &Default::default(),
+                        timer: "",
+                        paused: false,
+                        tray: &[],
+                        send_queue: &[],
+                        share: None,
+                        alert: alert.as_ref(),
+                        drag: Default::default(),
+                        open,
+                        focus: None,
+                        options: &options,
+                    });
+                    if open {
+                        let mut paths = vec![name.clone()];
+                        if kind == "batch" {
+                            paths.push("Report.pdf".into());
+                        }
+                        let status = Status::Done {
+                            count: paths.len(),
+                            paths: paths.into(),
+                        };
+                        v.quick_actions(TimerPicker::Closed, false, &options, Some(&status), &[]);
+                    }
+                    let mut m = idle::Motion::default();
+                    m.reduced = true;
+                    if open {
+                        m.expanded = v.size(true, &options);
+                    } else {
+                        m.compact = v.size(false, &options);
+                    }
+                    m.set_open(open);
+                    p.scene.update(v, &m, true);
+                    // Reduced motion still fades the content in when opening.
+                    let mut s = m.step(0.);
+                    for _ in 0..20 {
+                        s = m.step(1. / 60.);
+                        p.scene.step(1. / 60., &m);
+                    }
+                    assert_eq!(s.alpha, 1.);
+                    let areas = p.scene.view.regions(p.layout(s));
+                    let drag = areas
+                        .iter()
+                        .find(|r| {
+                            r.action
+                                == if open {
+                                    Action::DragReceived
+                                } else {
+                                    Action::DragCard
+                                }
+                        })
+                        .unwrap();
+                    assert!(drag.w > 80.);
+                    for (i, r) in areas.iter().enumerate() {
+                        assert_eq!(
+                            view::hit(&areas, r.x + r.w / 2., r.y + r.h / 2., s.height),
+                            Some((i, r.action))
+                        );
+                    }
+                    let index = areas.iter().position(|r| r.action == action).unwrap();
+                    p.press = None;
+                    p.paint(s, &eyes)?;
+                    let resting = pixels(&p);
+                    capture(&p, &format!("files-{kind}-{width}-{dpi}"));
+                    p.press = Some((index, action, 1.));
+                    p.paint(s, &eyes)?;
+                    let pressed = pixels(&p);
+                    assert!(
+                        resting.iter().zip(&pressed).filter(|(a, b)| a != b).count() > 150,
+                        "missing press feedback for {kind} at width {width}, {dpi} dpi"
+                    );
+                    capture(&p, &format!("down-{kind}-{width}-{dpi}"));
+                    p.press = None;
+                    p.paint(s, &eyes)?;
+                    assert!(resting == pixels(&p));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn quick_actions_fit_and_draw_at_each_scale() -> Result<()> {
         let eyes = Eyes::default();
         for dpi in [96, 120, 144, 192] {
@@ -1583,7 +1763,7 @@ mod tests {
                     ),
                 ] {
                     let mut v = fixture(None, false, None);
-                    v.quick_actions(picker, false, &crate::prefs::Options::default(), None);
+                    v.quick_actions(picker, false, &crate::prefs::Options::default(), None, &[]);
                     let mut m = idle::Motion::default();
                     m.reduced = true;
                     m.set_open(true);
@@ -1811,7 +1991,7 @@ mod tests {
         }
         let resting = m.step(0.);
         assert_eq!(resting.height, 298.);
-        m.gesture.begin_tray(290.);
+        m.gesture.begin_control(290.);
         m.wake();
         for _ in 0..60 {
             assert_eq!(m.step(1. / 60.), resting);

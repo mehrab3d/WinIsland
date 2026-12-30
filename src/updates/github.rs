@@ -54,7 +54,7 @@ fn version(s: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 
-fn parse(bytes: &[u8], current: &str) -> Result<Option<Update>> {
+pub(super) fn parse(bytes: &[u8], current: &str) -> Result<Option<Update>> {
     let release: Release =
         serde_json::from_slice(bytes).map_err(|_| "GitHub returned an unreadable release.")?;
     if release.draft || release.prerelease {
@@ -277,7 +277,7 @@ mod tests {
     #[ignore = "uses the public release after publishing"]
     fn live_release() {
         let raw = get(w!("api.github.com"), LATEST, 512 * 1024, false).unwrap();
-        let update = parse(&raw, "0.0.0").unwrap().unwrap();
+        let update = parse(&raw, "0.3.2").unwrap().unwrap();
         assert_eq!(update.tag, format!("v{CURRENT}"));
         assert_eq!(parse(&raw, CURRENT).unwrap(), None);
         let bytes = update.download().unwrap();

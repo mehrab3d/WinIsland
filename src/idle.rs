@@ -153,7 +153,7 @@ pub struct Gesture {
     start: Option<f32>,
     delta: f32,
     dragging: bool,
-    on_tray: bool,
+    on_control: bool,
 }
 impl Gesture {
     pub fn begin(&mut self, screen_y: f32) {
@@ -162,11 +162,10 @@ impl Gesture {
             ..Self::default()
         };
     }
-    // Keep the row under the pointer during long presses and OLE drag starts.
-    // Press scaling the entire shell can otherwise move the last item away.
-    pub fn begin_tray(&mut self, screen_y: f32) {
+    // Controls give local feedback. Scaling the shell would shift their hit targets.
+    pub fn begin_control(&mut self, screen_y: f32) {
         self.begin(screen_y);
-        self.on_tray = true;
+        self.on_control = true;
     }
     pub fn active(self) -> bool {
         self.start.is_some()
@@ -177,7 +176,7 @@ impl Gesture {
         };
         let previous = self.delta;
         self.delta = screen_y - start;
-        self.dragging |= !self.on_tray && self.delta.abs() > 5.;
+        self.dragging |= !self.on_control && self.delta.abs() > 5.;
         self.dragging && previous != self.delta
     }
     pub fn release(&mut self, screen_y: f32, open: bool) -> Option<bool> {
@@ -295,8 +294,8 @@ impl Motion {
             (self.compact.0, self.compact.1, self.corner)
         };
         let dragging = self.gesture.dragging;
-        let pressed = self.gesture.active() && !dragging && !self.gesture.on_tray;
-        if self.hover && (!self.gesture.active() || self.gesture.on_tray) && !self.reduced {
+        let pressed = self.gesture.active() && !dragging && !self.gesture.on_control;
+        if self.hover && (!self.gesture.active() || self.gesture.on_control) && !self.reduced {
             w += 10.;
             h += 2.;
         }

@@ -7,6 +7,9 @@ import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
+import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.StateListDrawable
+import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.*
 import android.text.InputFilter
@@ -29,6 +32,39 @@ internal val subtle = Color.rgb(165,174,185)
 internal val mint = Color.rgb(149,233,208)
 internal val white = Color.rgb(247,249,250)
 internal fun Context.dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+
+// Start visual feedback on contact even inside a scroll container. Scrolling
+// still cancels the child's click through the normal Android touch dispatch.
+internal class IslandScroll(context: Context) : ScrollView(context) {
+    override fun shouldDelayChildPressedState() = false
+}
+
+internal fun View.tapSurface(primary: Boolean = false, fill: Int = if (primary) mint else panel, radius: Int = 16) {
+    fun shape(color: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = context.dp(radius).toFloat()
+    }
+    val face = StateListDrawable().apply {
+        addState(intArrayOf(android.R.attr.state_pressed),
+            shape(if (primary) Color.rgb(104,195,171) else Color.rgb(49,70,71)))
+        addState(intArrayOf(android.R.attr.state_focused),shape(if (primary) white else Color.rgb(44,57,64)))
+        addState(intArrayOf(),shape(fill))
+    }
+    backgroundTintList = null
+    background = RippleDrawable(ColorStateList.valueOf(
+        if (primary) 0x440B2523 else 0x5495E9D0),face,shape(Color.WHITE))
+    stateListAnimator = null
+}
+
+internal fun Button.styleAction(primary: Boolean) {
+    isAllCaps = false
+    textSize = 16f
+    setTextColor(if (primary) bg else white)
+    typeface = Typeface.create("sans-serif-medium",Typeface.NORMAL)
+    tapSurface(primary)
+    minHeight = context.dp(54)
+    setPadding(context.dp(14),context.dp(10),context.dp(14),context.dp(10))
+}
 
 // The island and its two eyes mirror the desktop overlay.
 internal class IslandMark @JvmOverloads constructor(context: Context, val ready: Boolean = true) : View(context) {
@@ -162,17 +198,37 @@ class MainActivity : ComponentActivity() {
         if (key == "available") updateLabel()
         if (key in setOf("pin","alias","time","pc")) refresh()
     }
-    private val update = Runnable { render() }
+    // Rebuilding the page removes the touched View. Keep it alive through
+    // ACTION_UP, including the click Android posts for a fast tap.
+    private var touching = false
+    private var refreshPending = false
+    private val update = Runnable {
+        if (!touching) {
+            refreshPending = false
+            render()
+        }
+    }
     private val refresh: () -> Unit = {
+        refreshPending = true
         page.removeCallbacks(update)
-        page.postDelayed(update,60)
+        if (!touching) page.postDelayed(update,100)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) touching = true
+        val handled = super.dispatchTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            touching = false
+            if (refreshPending) refresh()
+        }
+        return handled
     }
 
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
-        val scroll = ScrollView(this).apply {
+        val scroll = IslandScroll(this).apply {
             isFillViewport = true
             setBackgroundColor(bg)
             if (Build.VERSION.SDK_INT >= 30) setOnApplyWindowInsetsListener { view, insets ->
@@ -200,6 +256,8 @@ class MainActivity : ComponentActivity() {
         if (pin.isNotEmpty()) render() else updateLabel()
     }
     override fun onStop() {
+        touching = false
+        refreshPending = false
         receiver.remove(refresh)
         settings.unregisterOnSharedPreferenceChangeListener(listener)
         page.removeCallbacks(update)
@@ -226,17 +284,11 @@ class MainActivity : ComponentActivity() {
     }
     private fun LinearLayout.button(title: String, gap: Int = 12, primary: Boolean = false, action: () -> Unit): Button {
         val button = Button(this@MainActivity).apply {
-            isAllCaps = false
             text = title
-            textSize = 16f
-            setTextColor(if (primary) bg else white)
-            typeface = Typeface.create("sans-serif-medium",Typeface.NORMAL)
-            background = android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf(0x305D8C85),surface(if(primary) mint else panel,16),null)
-            stateListAnimator = null
+            styleAction(primary)
             setOnClickListener { action() }
         }
-        place(button,gap,54)
+        place(button,gap)
         return button
     }
     private fun LinearLayout.card(gap: Int = 16, body: LinearLayout.() -> Unit) {
@@ -367,6 +419,7 @@ class MainActivity : ComponentActivity() {
             val size = Formatter.formatShortFileSize(this@MainActivity,settings.getLong("size",0))
             val whenText = DateUtils.getRelativeTimeSpanString(settings.getLong("time",0))
             label("$size   ·   $whenText",14,subtle,4)
+            tapSurface(radius = 20)
             setOnClickListener { openFile() }
         }
         card {
@@ -413,6 +466,7 @@ class MainActivity : ComponentActivity() {
         } else label("Edit Quick Settings to add the WinIsland tile.",14,subtle,8)
         label("Forget PC",15,subtle,7,center = true).apply {
             minHeight = dp(50)
+            tapSurface(fill = Color.TRANSPARENT)
             setOnClickListener {
                 AlertDialog.Builder(this@MainActivity).setTitle("Forget this PC?")
                     .setMessage("Receiving will stop. Files you already saved will stay on your phone.")

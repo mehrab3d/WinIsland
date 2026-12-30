@@ -14,6 +14,12 @@ Turn on **Launch at login** once to start the island automatically. Setup preser
 
 Setup prefers your existing Companion settings and PC identity. If you used the older LocalSend edition, your preferences carry over and you'll need to pair the phone before sending. You can still use Receive on Windows with a compatible [LocalSend](https://github.com/localsend/protocol) sender.
 
+## Drag a download or shared file
+
+On Windows, drag the filename on a completed download or transfer into File Explorer or another app to copy it. Dragging a group copies all the files together. The originals stay where they were saved.
+
+Select **Keep** on a download or received transfer to add the files to **File tray**. This appears when file drops are enabled and the tray has room for all new files. Expand the tray to drag them one at a time.
+
 ## Keep a browser image in the file tray
 
 Drag the picture itself onto **File tray** on the left side of the island. When the browser provides image data, WinIsland keeps a temporary image file that you can drag into File Explorer. Copy it out before clearing the tray, letting the item expire or quitting. The tray accepts images up to 40 MiB. If the browser only shares a link, WinIsland keeps the link when text drops are enabled.
@@ -44,7 +50,8 @@ Pairing uses local network discovery and certificate verification. The phone acc
 
 Both apps can check GitHub daily. Downloads and installation require your approval. Files and pairing details stay on your devices. Local transfers work without an internet connection.
 
-- **Windows** — when an automatic check finds a new version, an **Update available** pill appears below the notch for 15 seconds. Click the pill to review the download or **×** to dismiss it. The update stays available in the tray. Use **Check for updates** to check manually and **Check automatically** to turn background checks on or off. Setup is unsigned and Windows may show a warning.
+- **Windows** — Starting with v0.3.3, a new release opens an **Update WinIsland?** window. It stays open until you choose **Later** or **Update**. The separate pill below the notch fades after 15 seconds. Clicking **×** dismisses only the pill. **Later** keeps the download in the system tray menu. **Update** downloads and verifies the installer, then asks before opening Setup. Setup is unsigned and Windows may show a warning.
+- **Earlier Windows versions** — Click the update notification or right-click the WinIsland tray icon and choose **Check for updates** or **Download WinIsland**. The automatic window will appear for future releases once you have v0.3.3. Use **Check automatically** in the tray menu to turn background checks on or off.
 - **Android** — scroll down to **Check for updates** or **Check daily for updates**. Android may ask you to allow installations from WinIsland. You can turn this permission off after updating. The release APK has debugging disabled and retains the original development signing certificate for in-place upgrades.
 
 Download only from this repository. Both updaters check the file size and SHA-256 digest published by GitHub. Android also checks the app ID, version and signer before offering installation.

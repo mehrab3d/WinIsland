@@ -3,7 +3,6 @@ package dev.winisland.receive
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.*
 import android.provider.OpenableColumns
@@ -45,14 +44,8 @@ class ShareActivity : Activity() {
             add(this)
         }
         fun button(accent: Boolean) = Button(this).apply {
-            isAllCaps = false
-            textSize = 16f
-            setTextColor(if (accent) bg else white)
-            background = GradientDrawable().apply {
-                cornerRadius = dp(16).toFloat()
-                setColor(if (accent) mint else panel)
-            }
-            add(this,54)
+            styleAction(accent)
+            add(this)
         }
         text(15,mint).text = "WinIsland"
         add(IslandMark(this),112)
@@ -69,7 +62,7 @@ class ShareActivity : Activity() {
         }
         val outer = FrameLayout(this)
         outer.addView(page,FrameLayout.LayoutParams(minOf(dp(520),resources.displayMetrics.widthPixels),-2,Gravity.CENTER))
-        setContentView(ScrollView(this).apply { isFillViewport = true; addView(outer) })
+        setContentView(IslandScroll(this).apply { isFillViewport = true; addView(outer) })
         if (expected.isEmpty()) {
             title.text = "Pair your PC first"
             detail.text = "Open Phone connection on your PC and scan its QR code in WinIsland. Then share your files again."

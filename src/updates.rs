@@ -2,7 +2,10 @@
 //! worker is running so nested Win32 menus can't consume a completion message.
 mod github;
 mod pill;
-use crate::transfer;
+use crate::{
+    settings::update::{Choice, Prompt},
+    transfer,
+};
 use github::{CURRENT, Update};
 pub use pill::Pill;
 use std::{
@@ -139,6 +142,8 @@ pub struct Updater {
     manual: bool,
     downloading: bool,
     available: Option<Update>,
+    pending_prompt: bool,
+    prompt: Option<Prompt>,
     pub pill: Option<Pill>,
     pub install: Option<Installer>,
 }
@@ -193,7 +198,7 @@ impl Updater {
             unsafe {
                 SetTimer(Some(window), CHECK, DAY, None);
             }
-            if self.worker.is_none() {
+            if self.worker.is_none() && self.prompt.is_none() {
                 self.start(window, None, false);
             }
         }
@@ -205,19 +210,63 @@ impl Updater {
             self.manual = true;
             return;
         }
-        if let Some(update) = self.available.take() {
-            if confirm(
-                window,
-                &format!(
-                    "WinIsland {} is available. You have v{CURRENT}.\n\nDownload the installer from github.com/mehrab3d/WinIsland? You can choose when to install it.",
-                    update.tag
-                ),
-            ) {
-                self.start(window, Some(update), true);
-            }
+        if self.available.is_some() {
+            self.show_prompt(window, true);
         } else {
             self.start(window, None, true);
         }
+    }
+
+    pub fn present_pending(&mut self, window: HWND, enabled: bool, allowed: bool) {
+        if !enabled {
+            self.pending_prompt = false;
+        } else if self.pending_prompt && allowed {
+            self.show_prompt(window, false);
+        }
+    }
+
+    fn show_prompt(&mut self, window: HWND, manual: bool) {
+        self.pending_prompt = false;
+        let Some(update) = &self.available else {
+            return;
+        };
+        if self.prompt.is_none() {
+            self.prompt = Prompt::new(&update.tag).ok();
+        }
+        if let Some(prompt) = &self.prompt {
+            prompt.show(manual);
+        } else if confirm(
+            window,
+            &format!(
+                "WinIsland {} is available. You have v{CURRENT}.\n\nDownload the installer from github.com/mehrab3d/WinIsland? You can choose when to install it.",
+                update.tag
+            ),
+        ) {
+            self.choose(window, Choice::Update);
+        }
+    }
+
+    fn choose(&mut self, window: HWND, choice: Choice) {
+        self.prompt = None;
+        self.pill = None;
+        if choice == Choice::Update
+            && let Some(update) = self.available.take()
+        {
+            self.start(window, Some(update), true);
+        }
+    }
+
+    pub fn dispatch_prompt(&mut self, window: HWND, msg: &MSG) -> bool {
+        let Some(prompt) = &self.prompt else {
+            return false;
+        };
+        if !prompt.owns(msg) {
+            return false;
+        }
+        if let Some(choice) = prompt.dispatch(msg) {
+            self.choose(window, choice);
+        }
+        true
     }
 
     pub fn poll(&mut self, window: HWND, enabled: bool, busy: impl Fn() -> bool) {
@@ -239,6 +288,7 @@ impl Updater {
         }
         match result {
             Ok(Response::Checked(None)) => {
+                self.pending_prompt = false;
                 self.pill = None;
                 self.available = None;
                 if self.manual {
@@ -246,9 +296,11 @@ impl Updater {
                 }
             }
             Ok(Response::Checked(Some(update))) => {
-                // Keep the download available in the tray after the pill closes.
+                // The notification has a short lifetime. The independent prompt
+                // stays open until a choice, even if the pill is dismissed.
                 if !self.manual {
                     self.pill = Pill::new(&update.tag).ok();
+                    self.pending_prompt = true;
                 }
                 self.available = Some(update);
                 if self.manual {
@@ -292,6 +344,64 @@ impl Updater {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn checked(manual: bool, enabled: bool) -> Updater {
+        let mut updater = Updater {
+            manual,
+            worker: Some(thread::spawn(|| {
+                let release = serde_json::json!({
+                    "tag_name":"v0.4.0", "draft":false, "prerelease":false,
+                    "assets":[{"name":"WinIsland-Setup.exe","state":"uploaded","size":3,
+                        "digest":format!("sha256:{}", "a".repeat(64))}]
+                });
+                github::parse(release.to_string().as_bytes(), CURRENT).map(Response::Checked)
+            })),
+            ..Default::default()
+        };
+        while !updater.worker.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        updater.poll(HWND::default(), enabled, || false);
+        updater
+    }
+
+    #[test]
+    fn automatic_prompt_survives_pill_and_later_keeps_tray_download() {
+        let w = HWND::default();
+        let mut updater = checked(false, true);
+        assert!(updater.pill.is_some());
+        updater.present_pending(w, true, false);
+        assert!(updater.prompt.is_none());
+        updater.present_pending(w, true, true);
+        let hwnd = updater.prompt.as_ref().unwrap().handle();
+        updater.pill = None;
+        updater.present_pending(w, true, false);
+        updater.present_pending(w, true, true);
+        assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        updater.request(w);
+        assert_eq!(updater.prompt.as_ref().unwrap().handle(), hwnd);
+        updater.choose(w, Choice::Later);
+        assert!(updater.worker.is_none() && updater.install.is_none());
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        updater.present_pending(w, true, true);
+        assert!(updater.prompt.is_none());
+        assert_eq!(updater.label(), "Download WinIsland v0.4.0…");
+        updater.request(w);
+        assert!(updater.prompt.is_some());
+    }
+
+    #[test]
+    fn disabling_checks_suppresses_pending_prompts_but_allows_manual_checks() {
+        let mut updater = checked(false, false);
+        updater.present_pending(HWND::default(), true, true);
+        assert!(updater.prompt.is_none() && updater.pill.is_none());
+        let mut updater = checked(false, true);
+        updater.present_pending(HWND::default(), false, true);
+        updater.present_pending(HWND::default(), true, true);
+        assert!(updater.prompt.is_none());
+        let updater = checked(true, false);
+        assert!(updater.prompt.is_some() && updater.pill.is_none());
+    }
+
     #[test]
     fn saved_file_retains_internet_zone_and_is_never_overwritten() {
         let path = std::env::temp_dir().join(format!("WinIsland-{}-test.bin", std::process::id()));

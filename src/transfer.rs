@@ -106,11 +106,41 @@ impl Item {
             }
         }
     }
-    pub fn drag(&self, window: HWND) {
-        unsafe {
-            if let Ok(data) = self.data() {
-                let _ = SHDoDragDrop(Some(window), &data, None, DROPEFFECT_COPY);
+}
+
+// Use the same shell representation as Explorer. A batch is one drag, and
+// a missing file must not silently turn it into a different selection.
+fn selection(items: &[Item]) -> Result<IDataObject> {
+    match items {
+        [] => return Err(Error::from_hresult(E_INVALIDARG)),
+        [one] => return one.data(),
+        _ => {}
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    unsafe {
+        let result = (|| {
+            for item in items {
+                let path = item
+                    .file_path()
+                    .filter(|p| p.exists())
+                    .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+                let mut id = std::ptr::null_mut();
+                SHParseDisplayName(&HSTRING::from(path), None, &mut id, 0, None)?;
+                ids.push(id.cast_const());
             }
+            SHCreateShellItemArrayFromIDLists(&ids)?.BindToHandler(None, &BHID_DataObject)
+        })();
+        for id in ids {
+            CoTaskMemFree(Some(id.cast()));
+        }
+        result
+    }
+}
+
+pub fn drag(window: HWND, items: &[Item]) {
+    if let Ok(data) = selection(items) {
+        unsafe {
+            let _ = SHDoDragDrop(Some(window), &data, None, DROPEFFECT_COPY);
         }
     }
 }
@@ -629,6 +659,36 @@ mod tests {
             let obj = item.data()?;
             let rules = Rules::from(&Options::default());
             assert_eq!(extract(&obj, rules), [item]);
+            let root = std::env::current_dir().unwrap();
+            let batch = ["Cargo.toml", "Cargo.lock"].map(|name| Item::File(root.join(name)));
+            let outgoing = selection(&batch)?;
+            assert_eq!(extract(&outgoing, rules), batch);
+            let dest = std::env::temp_dir().join(format!("wi-batch-copy-{}", std::process::id()));
+            std::fs::create_dir(&dest).unwrap();
+            unsafe {
+                let folder: IShellItem =
+                    SHCreateItemFromParsingName(&HSTRING::from(dest.as_path()), None)?;
+                let copy: IFileOperation =
+                    CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+                copy.SetOperationFlags(FOF_NO_UI)?;
+                copy.CopyItems(&outgoing, &folder)?;
+                copy.PerformOperations()?;
+            }
+            for item in &batch {
+                let path = item.file_path().unwrap();
+                let duplicate = dest.join(path.file_name().unwrap());
+                assert!(std::fs::read(&duplicate).unwrap() == std::fs::read(path).unwrap());
+                std::fs::remove_file(duplicate).unwrap();
+            }
+            std::fs::remove_dir(dest).unwrap();
+            assert!(selection(&[]).is_err());
+            assert!(
+                selection(&[
+                    batch[0].clone(),
+                    Item::File(root.join("wi-test-missing.file"))
+                ])
+                .is_err()
+            );
             unsafe {
                 let hwnd = CreateWindowExW(
                     WS_EX_TOOLWINDOW,

@@ -3,6 +3,7 @@
 mod picker;
 use crate::eyes::{EyeStyle, Eyes};
 mod style;
+pub mod update;
 use crate::accent::{Accent, PRESETS};
 use crate::{
     audio::Snapshot,
@@ -1204,7 +1205,12 @@ fn paint(hwnd: HWND, msg: u32, wp: WPARAM, id: usize) -> LRESULT {
         let _ = GetClientRect(hwnd, &mut r);
         let focus = GetFocus() == hwnd && KEYBOARD.get();
         let hot = HOVER.get() == hwnd;
-        let pressed = id != 0 && GetCapture() == hwnd && hot;
+        let pressed = !matches!(id, 0 | update::PANEL)
+            && if matches!(id, FIELD | HUE) {
+                GetCapture() == hwnd
+            } else {
+                SendMessageW(hwnd, BM_GETSTATE, None, None).0 & 4 != 0 // BST_PUSHED
+            };
         if r.right > 0 && r.bottom > 0 && !dc.is_invalid() {
             let _ = style::render(dc, r, id, focus, hot, pressed);
         }
@@ -1273,6 +1279,9 @@ unsafe extern "system" fn child(
                 }
                 let result = DefSubclassProc(hwnd, msg, wp, lp);
                 let _ = InvalidateRect(Some(hwnd), None, false);
+                if msg == WM_LBUTTONDOWN {
+                    let _ = UpdateWindow(hwnd);
+                }
                 return result;
             }
             _ => {}

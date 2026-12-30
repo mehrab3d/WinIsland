@@ -9,7 +9,11 @@ use windows::{
     Win32::{
         Foundation::*,
         System::LibraryLoader::GetModuleHandleW,
-        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
+            WindowsAndMessaging::*,
+        },
     },
     core::{Error, HSTRING, Result, w},
 };
@@ -106,6 +110,9 @@ impl Pill {
         if self.last.take().is_some() {
             self.pressed = None;
             unsafe {
+                if GetCapture() == self.window.0 {
+                    let _ = ReleaseCapture();
+                }
                 let _ = KillTimer(Some(self.window.0), FRAME);
                 let _ = ShowWindow(self.window.0, SW_HIDE);
             }
@@ -146,7 +153,11 @@ impl Pill {
         }
         let opacity = opacity(now - self.started, self.deadline - now, reduced);
         origin.y -= ((1. - opacity as f32 / 255.) * 5. * painter.scale).round() as i32;
+        if unsafe { GetCapture() } != hwnd {
+            self.pressed = None;
+        }
         let frame = PillFrame {
+            pressed: self.pressed.filter(|p| hover == Some(*p)),
             origin,
             size,
             hover,
@@ -207,9 +218,24 @@ impl Pill {
                     return self.sync(anchor, painter, options, reduced);
                 }
             }
-            WM_LBUTTONDOWN => self.pressed = button(),
+            WM_LBUTTONDOWN => {
+                self.pressed = button();
+                if self.pressed.is_some() {
+                    unsafe {
+                        SetCapture(self.window.0);
+                    }
+                }
+                return self.sync(anchor, painter, options, reduced);
+            }
             WM_LBUTTONUP => {
                 let clicked = button();
+                if unsafe { GetCapture() } != self.window.0 {
+                    self.pressed = None;
+                } else {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
                 if self.pressed.take() == clicked && clicked.is_some() {
                     if clicked == Some(PillHit::Review) {
                         unsafe {
@@ -223,6 +249,7 @@ impl Pill {
                     }
                     return false;
                 }
+                return self.sync(anchor, painter, options, reduced);
             }
             WM_CLOSE | WM_RBUTTONUP => return false,
             _ => unsafe {

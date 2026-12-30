@@ -187,6 +187,10 @@ fn island_sender_and_receiver_transfer_two_files_over_tls() {
     assert!(matches!(rx.read(), Status::Done { count: 2, .. }));
     let path = rx.0.folder.join("notes.txt");
     let second = rx.0.folder.join("notes (1).txt");
+    let Status::Done { paths, .. } = rx.read() else {
+        panic!("No completed transfer")
+    };
+    assert_eq!(paths.as_ref(), &[path.clone(), second.clone()]);
     assert_eq!(fs::read(&path).unwrap(), vec![42; CHUNK_SIZE * 3 + 1]);
     assert!(fs::read(&second).unwrap().is_empty());
     fs::remove_file(path).unwrap();

@@ -12,6 +12,7 @@ pub struct PillFrame {
     pub size: SIZE,
     pub accent: u32,
     pub hover: Option<PillHit>,
+    pub pressed: Option<PillHit>,
     pub opacity: u8,
 }
 
@@ -48,7 +49,9 @@ impl Painter {
             t.Clear(Some(&D2D1_COLOR_F::default()));
             let pill = round(rect(0.5, 0.5, w - 0.5, h - 0.5), mid - 0.5);
             self.color(
-                if hover {
+                if frame.pressed == Some(PillHit::Review) {
+                    blend(0, frame.accent, 0.32)
+                } else if hover {
                     blend(0, frame.accent, 0.07)
                 } else {
                     0
@@ -72,7 +75,16 @@ impl Painter {
             stroke(chevron - 1.8, -3.5, chevron + 1.7, 0.);
             stroke(chevron + 1.7, 0., chevron - 1.8, 3.5);
             let x = w - mid;
-            self.color(0xffffff, if close { 0.23 } else { 0.09 });
+            self.color(
+                0xffffff,
+                if frame.pressed == Some(PillHit::Dismiss) {
+                    0.54
+                } else if close {
+                    0.23
+                } else {
+                    0.09
+                },
+            );
             t.FillEllipse(&circle(x, 11.), b);
             self.color(0xffffff, if close { 1. } else { 0.73 });
             stroke(x - 3., -3., x + 3., 3.);

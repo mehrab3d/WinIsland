@@ -145,6 +145,21 @@ fn taskbar_id() -> u32 {
     *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
 
+struct Press {
+    target: Option<(usize, Action)>,
+    start: (f32, f32),
+    items: Vec<Item>,
+}
+impl Press {
+    fn dragging(&self, x: f32, y: f32) -> bool {
+        matches!(
+            self.target,
+            Some((_, Action::DragCard | Action::DragReceived | Action::File(_)))
+        ) && !self.items.is_empty()
+            && (x - self.start.0).hypot(y - self.start.1) >= 6.
+    }
+}
+
 struct App {
     window: HWND,
     edge: HWND,
@@ -178,7 +193,9 @@ struct App {
     timer_focus: bool,
     expires: Option<u64>,
     drag: transfer::DropZone,
-    pressed: Option<(Action, f32, f32)>,
+    pressed: Option<Press>,
+    flash_until: Option<u64>,
+    received_until: Option<u64>,
     shape: idle::Shape,
     keyboard: Option<usize>,
     previous: HWND,
@@ -205,6 +222,17 @@ impl App {
     fn paint(&mut self) -> Result<()> {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f64();
+        if let Some(end) = self.flash_until {
+            let remaining = end.saturating_sub(ticks());
+            if remaining == 0 {
+                self.painter.press = None;
+                self.flash_until = None;
+            } else if let Some((_, _, strength)) = &mut self.painter.press
+                && !self.motion.reduced
+            {
+                *strength = (remaining as f32 / 90.).min(1.);
+            }
+        }
         let retreat = self.edge_slide.step(dt, self.motion.reduced);
         if retreat >= 1. {
             self.edge_revealed = false;
@@ -331,7 +359,7 @@ impl App {
         if self.drag == transfer::DropZone::None && !self.motion.gesture.active() {
             self.set_hover(over);
         }
-        let inside = (self.receiving() && self.motion.open)
+        let inside = ((self.receiving() || self.received_until.is_some()) && self.motion.open)
             || self.motion.gesture.active()
             || (self.keyboard.is_some() && self.options.hold)
             || over;
@@ -376,6 +404,8 @@ impl App {
             .watch_fullscreen(self.options.hide_full && !self.options.hidden);
         let allowed =
             !(self.options.hidden || (self.options.hide_full && shell::fullscreen(self.window)));
+        self.updates
+            .present_pending(self.window, self.options.check_updates, allowed);
         let armed = allowed && self.options.edge_only;
         let was_armed = unsafe { IsWindowVisible(self.edge) }.as_bool();
         if armed && (force || !was_armed || !self.edge_revealed && self.visible) {
@@ -460,6 +490,8 @@ impl App {
             self.keyboard = None;
             self.drag = transfer::DropZone::None;
             self.pressed = None;
+            self.flash_until = None;
+            self.painter.press = None;
             self.update_state();
             unsafe {
                 if GetCapture() == self.window {
@@ -497,7 +529,10 @@ impl App {
     }
 
     fn animating(&self) -> bool {
-        self.motion.animating || self.painter.scene.animating || self.edge_slide.moving()
+        self.motion.animating
+            || self.painter.scene.animating
+            || self.edge_slide.moving()
+            || self.flash_until.is_some()
     }
 
     fn wake_motion(&mut self) {
@@ -507,12 +542,25 @@ impl App {
         self.motion.wake();
     }
 
-    fn pointer_y(&self, msg: &MSG) -> Result<f32> {
-        let mut bounds = RECT::default();
-        unsafe {
-            GetWindowRect(self.window, &mut bounds)?;
+    fn action_items(&self, action: Action) -> Vec<Item> {
+        use Action::*;
+        match action {
+            DragCard | KeepDownload | Reveal | Open => match &self.alert {
+                Some(Alert::Ready(p)) => vec![Item::File(p.clone())],
+                Some(Alert::Image(_, item)) => vec![item.clone()],
+                Some(Alert::ShareDone(_, _, items)) => items.clone(),
+                _ => vec![],
+            },
+            DragReceived | KeepReceived | ShowReceived | StopReceiving => match &self.receive_state
+            {
+                Some(localsend::receive::Status::Done { paths, .. }) => {
+                    paths.iter().cloned().map(Item::File).collect()
+                }
+                _ => vec![],
+            },
+            File(i) | Remove(i) => self.tray.get(i).cloned().into_iter().collect(),
+            _ => vec![],
         }
-        Ok((bounds.top + (msg.lParam.0 >> 16) as i16 as i32) as f32 / self.painter.scale)
     }
 
     fn set_hover(&mut self, inside: bool) {
@@ -536,6 +584,7 @@ impl App {
         if inside {
             self.arm_leave();
         } else if !self.options.edge_only
+            && self.received_until.is_none()
             && self.motion.open
             && (!self.options.hold || self.keyboard.is_none())
         {
@@ -575,12 +624,11 @@ impl App {
         }
         let x = msg.lParam.0 as i16 as f32 / self.painter.scale;
         let y = (msg.lParam.0 >> 16) as i16 as f32 / self.painter.scale;
-        let hit = self
-            .regions()
-            .into_iter()
-            .find(|r| r.has(x, y) && (!r.action.is_tray() || r.y + r.h <= self.shape.height + 2.))
-            .map_or(Action::Expand, |r| r.action);
-        let screen_y = self.pointer_y(msg)?;
+        let target = view::hit(&self.regions(), x, y, self.shape.height);
+        let hit = target.map_or(Action::Expand, |(_, a)| a);
+        // The window can move between events while the notch resizes.
+        let screen_x = msg.pt.x as f32 / self.painter.scale;
+        let screen_y = msg.pt.y as f32 / self.painter.scale;
         match msg.message {
             WM_MOUSEMOVE => {
                 self.edge_slide.resume();
@@ -594,23 +642,28 @@ impl App {
                         self.expand(true)?;
                     }
                 }
-                if let Some((action @ (Action::DragCard | Action::File(_)), sx, sy)) = self.pressed
-                    && ((sx - x).abs() + (sy - y).abs()) > 6.
+                if let Some(press) = &self.pressed {
+                    let feedback = target
+                        .filter(|t| Some(*t) == press.target)
+                        .map(|(i, a)| (i, a, 1.));
+                    if self.painter.press != feedback {
+                        self.painter.press = feedback;
+                        self.paint()?;
+                    }
+                }
+                if self
+                    .pressed
+                    .as_ref()
+                    .is_some_and(|p| p.dragging(screen_x, screen_y))
                 {
-                    self.pressed = None;
+                    let press = self.pressed.take().unwrap();
+                    self.painter.press = None;
                     self.motion.gesture = idle::Gesture::default();
                     unsafe {
                         let _ = ReleaseCapture();
                     }
-                    let item = match (&self.alert, action) {
-                        (Some(Alert::Ready(p)), Action::DragCard) => Some(Item::File(p.clone())),
-                        (Some(Alert::Image(_, item)), Action::DragCard) => Some(item.clone()),
-                        (_, Action::File(i)) => self.tray.get(i).cloned(),
-                        _ => None,
-                    };
-                    if let Some(i) = item {
-                        i.drag(self.window);
-                    }
+                    self.paint()?;
+                    transfer::drag(self.window, &press.items);
                     self.check_pointer();
                     self.redraw()?;
                 } else if self.motion.gesture.update(screen_y) {
@@ -629,20 +682,31 @@ impl App {
                 {
                     return Ok(());
                 }
-                if self.options.activation == 2 && self.keyboard.is_none() && self.alert.is_none() {
+                if self.options.activation == 2
+                    && self.keyboard.is_none()
+                    && self.alert.is_none()
+                    && !self.motion.open
+                {
                     return Ok(());
                 }
                 unsafe {
                     let _ = KillTimer(Some(self.window), COLLAPSE);
                     SetCapture(self.window);
                 }
-                self.pressed = Some((hit, x, y));
-                if hit.is_tray() {
-                    self.motion.gesture.begin_tray(screen_y);
+                self.pressed = Some(Press {
+                    target,
+                    start: (screen_x, screen_y),
+                    items: self.action_items(hit),
+                });
+                self.flash_until = None;
+                self.painter.press = target.map(|(i, a)| (i, a, 1.));
+                if target.is_some() {
+                    self.motion.gesture.begin_control(screen_y);
                 } else {
                     self.motion.gesture.begin(screen_y);
                 }
                 self.wake_motion();
+                self.paint()?;
             }
             WM_LBUTTONUP => {
                 let pressed = self.pressed.take();
@@ -655,10 +719,16 @@ impl App {
                     }
                 }
                 self.wake_motion();
-                if let Some((action, sx, sy)) = pressed
-                    && action != Action::Expand
+                self.painter.press = None;
+                if let Some(Press {
+                    target: Some((index, action)),
+                    items,
+                    ..
+                }) = pressed
                 {
-                    if hit == action && (x - sx).abs() + (y - sy).abs() < 12. {
+                    if target == Some((index, action)) && self.action_items(action) == items {
+                        self.painter.press = Some((index, action, 1.));
+                        self.flash_until = Some(ticks() + 150);
                         self.act(action)?;
                     }
                 } else if self.alert.is_some() {
@@ -674,6 +744,7 @@ impl App {
                 if self.motion.gesture.active() && unsafe { GetCapture() } != self.window =>
             {
                 self.pressed = None;
+                self.painter.press = None;
                 self.motion.gesture = idle::Gesture::default();
                 self.wake_motion();
                 self.check_pointer();
@@ -859,8 +930,14 @@ impl App {
     fn update_state(&mut self) {
         self.eyes.color = self.options.eye_tint();
         let now = ticks();
+        if !matches!(
+            self.receive_state,
+            Some(localsend::receive::Status::Done { .. })
+        ) {
+            self.received_until = None;
+        }
         self.timers.alert.set_interaction(
-            self.visible && self.motion.hover,
+            self.visible && (self.motion.hover || self.pressed.is_some()),
             self.keyboard.is_some(),
             now,
         );
@@ -932,6 +1009,7 @@ impl App {
                 !timer.is_empty(),
                 &self.options,
                 self.receive_state.as_ref(),
+                &self.tray,
             );
         } else {
             self.close_picker();
@@ -1006,6 +1084,7 @@ impl App {
             .chain(self.timers.alert.deadline_ms())
             .chain(self.pending.as_ref().map(|(_, t)| *t))
             .chain(self.expires)
+            .chain(self.received_until)
             .chain(media_tick)
             .min();
         unsafe {
@@ -1206,6 +1285,7 @@ impl App {
                 && matches!(state, Status::Saving { .. } | Status::Done { .. })
                 && !matches!(self.receive_state, Some(Status::Saving { .. }))
                 && self.receive_state.as_ref() != Some(&state));
+        self.received_until = matches!(state, Status::Done { .. }).then(|| ticks() + 6000);
         self.receive_state = (!matches!(state, Status::Stopped)).then_some(state);
         if offer && self.drag == transfer::DropZone::None && !self.options.hidden {
             self.close_picker();
@@ -1250,7 +1330,14 @@ impl App {
             let alert = match &snap.state {
                 localsend::ShareState::Done { alias, count } => {
                     worker.clear_terminal_state();
-                    Some(Alert::ShareDone(alias.clone(), *count))
+                    let items = if self.send_queue.len() == *count
+                        && self.send_queue.iter().all(|i| i.file_path().is_some())
+                    {
+                        std::mem::take(&mut self.send_queue)
+                    } else {
+                        vec![]
+                    };
+                    Some(Alert::ShareDone(alias.clone(), *count, items))
                 }
                 localsend::ShareState::Error(msg) => {
                     worker.clear_terminal_state();
@@ -1435,6 +1522,36 @@ impl App {
                     return self.receive_changed();
                 }
             }
+            KeepDownload | KeepReceived => {
+                let paths = match action {
+                    KeepDownload => match &self.alert {
+                        Some(Alert::Ready(p)) => std::slice::from_ref(p),
+                        _ => return Ok(()),
+                    },
+                    _ => match &self.receive_state {
+                        Some(localsend::receive::Status::Done { paths, .. }) => paths.as_ref(),
+                        _ => return Ok(()),
+                    },
+                };
+                if view::can_keep(&self.options, &self.tray, paths) {
+                    for p in paths.iter().rev() {
+                        if !self.tray.iter().any(|i| i.file_path() == Some(p.as_path())) {
+                            self.tray.insert(0, Item::File(p.clone()));
+                        }
+                    }
+                    self.tray_menu.first = 0;
+                    self.tray_menu.expanded = true;
+                    self.expires = (self.options.expiry > 0)
+                        .then(|| ticks() + self.options.expiry as u64 * 1000);
+                    if action == KeepReceived {
+                        self.receive_state = None;
+                        self.received_until = None;
+                    } else {
+                        self.dismiss();
+                    }
+                    self.motion.set_open(true);
+                }
+            }
             StopReceiving | ShowReceived => {
                 if self.receiver.is_none()
                     && action == StopReceiving
@@ -1444,7 +1561,9 @@ impl App {
                     inbox.cancel();
                 }
                 if action == ShowReceived
-                    && let Some(localsend::receive::Status::Done { last, .. }) = &self.receive_state
+                    && let Some(localsend::receive::Status::Done { paths, .. }) =
+                        &self.receive_state
+                    && let Some(last) = paths.last()
                 {
                     transfer::reveal(last);
                 }
@@ -1540,7 +1659,7 @@ impl App {
                     }
                 }
             }
-            DragCard => {}
+            DragCard | DragReceived => {}
             PhoneSettings => {
                 self.dismiss();
                 self.open_settings()?;
@@ -1802,6 +1921,9 @@ impl App {
     }
 
     fn handle(&mut self, msg: &MSG) -> Result<()> {
+        if self.updates.dispatch_prompt(self.window, msg) {
+            return Ok(());
+        }
         if let Some(pill) = &mut self.updates.pill
             && pill.owns(msg)
         {
@@ -2050,6 +2172,8 @@ impl App {
                     self.reveal_edge()?;
                     self.sync_update_pill();
                 }
+                self.updates
+                    .present_pending(self.window, self.options.check_updates, self.visible);
             }
             WM_TIMER if msg.wParam.0 == EDGE_TIMER => self.check_edge()?,
             WM_TIMER if msg.wParam.0 == POPUP_TIMER => self.replace_level_popup(false),
@@ -2059,6 +2183,7 @@ impl App {
                 }
                 if !self.options.edge_only
                     && !self.receiving()
+                    && self.received_until.is_none()
                     && !self.motion.hover
                     && !self.motion.gesture.active()
                     && (!self.options.hold || self.keyboard.is_none())
@@ -2066,7 +2191,13 @@ impl App {
                     self.expand(false)?;
                 }
             }
-            WM_TIMER if msg.wParam.0 == FOCUS_TIMER => self.redraw()?,
+            WM_TIMER if msg.wParam.0 == FOCUS_TIMER => {
+                if self.received_until.is_some_and(|until| ticks() >= until) {
+                    self.received_until = None;
+                    self.check_pointer();
+                }
+                self.redraw()?;
+            }
             WM_TIMER if msg.wParam.0 == CONTENT_TIMER => {
                 if self.content_interval != 0 && self.visible && !self.animating() {
                     self.paint()?;
@@ -2277,6 +2408,8 @@ fn run() -> Result<Option<updates::Installer>> {
             expires: None,
             drag: transfer::DropZone::None,
             pressed: None,
+            flash_until: None,
+            received_until: None,
             shape: Motion::default().step(0.),
             keyboard: None,
             previous: HWND::default(),
@@ -2364,6 +2497,27 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn drag_threshold_only_applies_to_file_surfaces() {
+        let mut p = super::Press {
+            target: Some((1, super::Action::DragReceived)),
+            start: (10., 20.),
+            items: vec![super::Item::File("notes.txt".into())],
+        };
+        assert!(!p.dragging(14., 24.));
+        for a in [
+            super::Action::DragCard,
+            super::Action::DragReceived,
+            super::Action::File(0),
+        ] {
+            p.target = Some((1, a));
+            assert!(p.dragging(10., 26.));
+            assert!(p.dragging(3., 20.));
+        }
+        p.target = Some((1, super::Action::KeepReceived));
+        assert!(!p.dragging(90., 24.));
+    }
+
     use super::*;
 
     #[test]

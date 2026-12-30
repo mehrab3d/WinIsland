@@ -78,7 +78,7 @@ pub enum Status {
     },
     Done {
         count: usize,
-        last: PathBuf,
+        paths: Arc<[PathBuf]>,
     },
     Error(&'static str),
     Stopped,
@@ -115,6 +115,7 @@ struct Batch {
     ip: Ipv4Addr,
     id: String,
     pending: BTreeMap<String, Grant>,
+    saved: Vec<PathBuf>,
 }
 struct State {
     status: Status,
@@ -250,6 +251,7 @@ impl Session {
             ip,
             id: secret()?,
             pending: BTreeMap::new(),
+            saved: Vec::with_capacity(count),
         };
         let mut response = PrepareUploadResponse {
             session_id: batch.id.clone(),
@@ -379,20 +381,26 @@ impl Session {
         }
         temp.finish().map_err(|_| 500u16)?;
         let mut s = self.lock();
-        let Status::Saving {
-            finished, count, ..
-        } = &mut s.status
+        let State {
+            status: Status::Saving {
+                finished, count, ..
+            },
+            batch: Some(batch),
+            ..
+        } = &mut *s
         else {
             return Err(403);
         };
         let path = temp
             .publish(&self.folder, &file.meta.file_name)
             .map_err(|_| 500u16)?;
-        *finished += 1;
+        // Keep the actual names selected by publish, including collision suffixes.
+        batch.saved.push(path);
+        *finished = batch.saved.len();
         if *finished == *count {
             s.status = Status::Done {
                 count: *count,
-                last: path,
+                paths: std::mem::take(&mut batch.saved).into(),
             };
             s.batch = None;
         }

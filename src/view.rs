@@ -39,6 +39,9 @@ pub enum Action {
     Open,
     Review,
     DragCard,
+    DragReceived,
+    KeepDownload,
+    KeepReceived,
     Sound,
     PhoneSettings,
     SendToFavorite,
@@ -109,7 +112,7 @@ pub enum Alert {
     Image(u32, Item),
     Text(u32, &'static str, String),
     Copied,
-    ShareDone(String, usize),
+    ShareDone(String, usize, Vec<Item>),
     ShareError(String),
     PhoneNeeded,
 }
@@ -149,7 +152,8 @@ impl Alert {
     pub fn duration(&self, o: &Options) -> u64 {
         match self {
             Self::Volume(..) | Self::Brightness(_) | Self::Caps(_) => o.hud as u64,
-            Self::Ready(_) | Self::Image(..) | Self::Text(..) => 4000,
+            Self::Ready(_) | Self::ShareDone(..) => 6000,
+            Self::Image(..) | Self::Text(..) => 4000,
             Self::PhoneNeeded | Self::ShareError(_) => 6000,
             _ => 3000,
         }
@@ -294,6 +298,56 @@ pub struct Region {
     pub w: f32,
     pub h: f32,
 }
+// Prefer the exact control. Fill small gaps with the nearest safe target
+// without extending destructive actions, approval or file opening.
+pub fn hit(areas: &[Region], x: f32, y: f32, height: f32) -> Option<(usize, Action)> {
+    let mut best = None;
+    let mut nearest = 25.01;
+    for (i, r) in areas.iter().enumerate() {
+        if r.w <= 0. || (r.action.is_tray() && r.y + r.h > height + 2.) {
+            continue;
+        }
+        if r.has(x, y) {
+            return Some((i, r.action));
+        }
+        let dx = (r.x - x).max(x - r.x - r.w).max(0.);
+        let dy = (r.y - y).max(y - r.y - r.h).max(0.);
+        let distance = dx * dx + dy * dy;
+        if distance < nearest {
+            nearest = distance;
+            best = match r.action {
+                Action::AcceptFiles
+                | Action::DeclineFiles
+                | Action::Open
+                | Action::Remove(_)
+                | Action::Cancel
+                | Action::StopReceiving
+                | Action::ClearSend
+                | Action::CancelSend
+                | Action::SendToFavorite
+                | Action::Review => None,
+                _ => Some((i, r.action)),
+            };
+        }
+    }
+    best
+}
+
+pub fn can_keep(o: &Options, tray: &[Item], paths: &[PathBuf]) -> bool {
+    if !o.features.tray || !o.files {
+        return false;
+    }
+    let additional = paths
+        .iter()
+        .filter(|path| {
+            !tray
+                .iter()
+                .any(|item| item.file_path() == Some(path.as_path()))
+        })
+        .count();
+    additional > 0 && additional <= o.limit.saturating_sub(tray.len())
+}
+
 impl Region {
     pub fn has(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
@@ -433,8 +487,11 @@ impl View {
                     } else {
                         "Download".into()
                     };
-                    line.sub = "Ready".into();
+                    line.sub = "Drag to copy".into();
                     line.primary = DragCard;
+                    if can_keep(o, tray, std::slice::from_ref(p)) {
+                        line.add("Keep", KeepDownload);
+                    }
                     if o.open_file && crate::transfer::allowed(p) {
                         line.add("Open", Open);
                     }
@@ -456,12 +513,20 @@ impl View {
                     line.add("Review", Review);
                 }
                 Alert::Copied => line.label = "Clipboard updated".into(),
-                Alert::ShareDone(alias, count) => {
+                Alert::ShareDone(alias, count, items) => {
                     line.label = if *count == 1 {
                         format!("Sent 1 item to {}", short(alias, 14))
                     } else {
                         format!("Sent {count} items to {}", short(alias, 14))
                     };
+                    if !items.is_empty() {
+                        line.primary = DragCard;
+                        line.sub = if *count == 1 {
+                            "Drag to copy".into()
+                        } else {
+                            format!("Drag all {count} to copy")
+                        };
+                    }
                 }
                 Alert::PhoneNeeded => {
                     line.label = "Connect the phone app first".into();
@@ -476,7 +541,8 @@ impl View {
             }
             line.add("×", Dismiss);
             let (w, h) = match a {
-                Alert::Ready(_) => (328, 64),
+                Alert::Ready(_) => (368, 64),
+                Alert::ShareDone(..) => (328, 64),
                 Alert::Image(..) | Alert::Text(..) => (348, 68),
                 Alert::PhoneNeeded | Alert::ShareError(_) => (368, 68),
                 _ => (282, 58),
@@ -690,6 +756,7 @@ impl View {
         timing: bool,
         o: &Options,
         receive: Option<&crate::localsend::receive::Status>,
+        tray: &[Item],
     ) {
         use crate::localsend::receive::Status;
         use Action::*;
@@ -769,13 +836,26 @@ impl View {
                     l.progress = Some(p);
                     l.add("Cancel", StopReceiving);
                 }
-                Status::Done { count, .. } => {
-                    l.label = if *count == 1 {
+                Status::Done { count, paths } => {
+                    l.label = if *count == 1
+                        && o.names
+                        && let Some(name) = paths.first().and_then(|p| p.file_name())
+                    {
+                        name.to_string_lossy().into()
+                    } else if *count == 1 {
                         "Received 1 file".into()
                     } else {
                         format!("Received {count} files")
                     };
-                    l.sub = "Downloads / WinIsland".into();
+                    l.primary = DragReceived;
+                    l.sub = if *count == 1 {
+                        "Drag to copy".into()
+                    } else {
+                        "Drag all to copy".into()
+                    };
+                    if can_keep(o, tray, paths) {
+                        l.add("Keep", KeepReceived);
+                    }
                     l.add("Show", ShowReceived);
                     l.add("×", StopReceiving);
                 }
@@ -1151,6 +1231,34 @@ pub fn button_width(title: &str, action: Action) -> f32 {
 mod tests {
     use super::*;
     #[test]
+    fn taps_respect_exact_controls_and_safety_boundaries() {
+        let header = View::header(0., 320.);
+        let button = header[1];
+        let target = |x, y| hit(&header, x, y, 100.).map(|v| v.1);
+        assert_eq!(target(button.x - 2., 14.), Some(Action::Timer));
+        assert_eq!(target(button.x - 7., 14.), Some(Action::Receive));
+        assert_eq!(target(button.x, 9.), Some(Action::Timer));
+        assert_eq!(target(button.x, 8.), None);
+        for action in [Action::AcceptFiles, Action::Open, Action::Remove(1)] {
+            let r = Region { action, ..button };
+            assert_eq!(hit(&[r], r.x - 1., 22., 100.), None);
+            assert_eq!(hit(&[r], r.x + 1., 22., 100.), Some((0, action)));
+        }
+    }
+    #[test]
+    fn keep_requires_space_only_for_new_files() {
+        let o = Options {
+            limit: 2,
+            files: true,
+            ..Default::default()
+        };
+        let tray = [Item::File("one.txt".into())];
+        let batch = ["one.txt".into(), "two.txt".into(), "three.txt".into()];
+        assert!(!can_keep(&o, &tray, &batch[..1]));
+        assert!(can_keep(&o, &tray, &batch[..2]));
+        assert!(!can_keep(&o, &tray, &batch));
+    }
+    #[test]
     fn triple_activity_and_alert() {
         let o = Options::default();
         let a = Snapshot {
@@ -1290,11 +1398,11 @@ mod tests {
             assert!(matches!(picker, TimerPicker::Custom {minutes, ..} if minutes == expected));
         }
         let mut v = View::default();
-        v.quick_actions(picker, false, &Options::default(), None);
+        v.quick_actions(picker, false, &Options::default(), None, &[]);
         assert_eq!(controls(&v)[4].action, Action::EditMinutes);
         let mut next = View::default();
         picker.edit(Digit(5));
-        next.quick_actions(picker, false, &Options::default(), None);
+        next.quick_actions(picker, false, &Options::default(), None, &[]);
         assert!(v.same_body(&next));
     }
     #[test]
@@ -1303,7 +1411,7 @@ mod tests {
         let items = tray_items(2);
         let base = tray_view(&items, &mut TrayMenu::default(), true, 750.);
         let mut picker = base.clone();
-        picker.quick_actions(TimerPicker::Presets, false, &Options::default(), None);
+        picker.quick_actions(TimerPicker::Presets, false, &Options::default(), None, &[]);
         let controls_before = controls(&picker);
         assert_eq!(
             controls_before
@@ -1336,6 +1444,7 @@ mod tests {
             false,
             &Options::default(),
             Some(&offer),
+            &[],
         );
         let areas = controls(&incoming);
         assert_eq!(areas[3].action, DeclineFiles);
