@@ -8,7 +8,7 @@ use crate::accent::{Accent, PRESETS};
 use crate::{
     audio::Snapshot,
     idle::Position,
-    prefs::{DEFAULT_IDLE_WIDTH, IDLE_WIDTHS, Options, Reduced, login},
+    prefs::{DEFAULT_IDLE_WIDTH, IdleDisplay, Options, Reduced, login},
 };
 use std::cell::{Cell, RefCell};
 use windows::{
@@ -112,6 +112,14 @@ pub fn is_color(id: usize) -> bool {
 }
 pub const PHONE: usize = 566;
 pub const FORGET_PHONE: usize = 567;
+const IDLE_DISPLAY: usize = 568;
+pub const RECEIVE_FOLDER: usize = 569;
+const DEFAULT_RECEIVE_FOLDER: usize = 585;
+const DISPLAYS: [IdleDisplay; 3] = [
+    IdleDisplay::Eyes,
+    IdleDisplay::ClockBattery,
+    IdleDisplay::Both,
+];
 pub const PHONE_PAGE: usize = NAV + 11;
 const PAGES: [(&str, &str); 12] = [
     ("General", "\u{E713}"),
@@ -266,6 +274,17 @@ fn rows(page: usize, o: &Options, m: &Model) -> Vec<Row> {
             ),
         ],
         1 => vec![
+            Row::choice(
+                IDLE_DISPLAY,
+                "Idle display",
+                "Both puts the eyes between the clock and battery.",
+                &["Eyes", "Clock & battery", "Both"],
+                DISPLAYS
+                    .iter()
+                    .position(|mode| *mode == o.idle_display)
+                    .unwrap_or(0),
+                true,
+            ),
             Row::toggle(
                 VECTOR,
                 "Vector",
@@ -310,11 +329,11 @@ fn rows(page: usize, o: &Options, m: &Model) -> Vec<Row> {
                 let mut row = Row::action(
                     IDLE_WIDTH,
                     "Idle width",
-                    "Only while the eyes are visible",
-                    &format!("{} px", o.idle_width),
+                    "",
+                    &format!("{} px", o.display_width()),
                     true,
                 );
-                row.choices = IDLE_WIDTHS.iter().map(|n| format!("{n} px")).collect();
+                row.choices = o.idle_widths().iter().map(|n| format!("{n} px")).collect();
                 row
             },
             Row::choice(
@@ -534,7 +553,7 @@ fn rows(page: usize, o: &Options, m: &Model) -> Vec<Row> {
             Row::toggle(
                 FEATURES_TRAY,
                 "File tray",
-                "Drag items here to keep them within reach.",
+                "Drag the folded row for all files. Expand to drag one.",
                 o.features.tray,
                 true,
             ),
@@ -620,7 +639,7 @@ fn rows(page: usize, o: &Options, m: &Model) -> Vec<Row> {
             Row::toggle(
                 WIFI_AUTO,
                 "Auto-receive from paired phone",
-                "Save shares to Downloads / WinIsland without asking.",
+                "Save files from your paired phone without asking.",
                 o.wifi_auto,
                 o.features.tray && o.wifi_transfer,
             ),
@@ -641,6 +660,24 @@ fn rows(page: usize, o: &Options, m: &Model) -> Vec<Row> {
                     .position(|v| *v == o.wifi_alias)
                     .unwrap_or(0),
                 o.features.tray && o.wifi_transfer,
+            ),
+            Row::action(
+                RECEIVE_FOLDER,
+                "Save received files to",
+                &if o.receive_folder.as_os_str().is_empty() {
+                    "Downloads / WinIsland".into()
+                } else {
+                    o.receive_folder.display().to_string()
+                },
+                "Choose folder",
+                true,
+            ),
+            Row::action(
+                DEFAULT_RECEIVE_FOLDER,
+                "Use Downloads / WinIsland",
+                "",
+                "Restore default",
+                !o.receive_folder.as_os_str().is_empty(),
             ),
         ],
         7 => vec![
@@ -833,6 +870,7 @@ pub fn change(page: usize, id: usize, index: usize, o: &mut Options) {
             }
             1 => {
                 o.accent = d.accent;
+                o.idle_display = d.idle_display;
                 o.eye_style = d.eye_style;
                 o.eye_color = d.eye_color;
                 o.match_accent = d.match_accent;
@@ -880,6 +918,7 @@ pub fn change(page: usize, id: usize, index: usize, o: &mut Options) {
                 o.wifi_passive = d.wifi_passive;
                 o.wifi_auto = d.wifi_auto;
                 o.wifi_alias = d.wifi_alias;
+                o.receive_folder.clear();
             }
             7 => {
                 o.private = d.private;
@@ -944,13 +983,18 @@ pub fn change(page: usize, id: usize, index: usize, o: &mut Options) {
         REPLACE_HUD => o.replace_hud = !o.replace_hud,
         VECTOR => o.eye_style = EyeStyle::Vector,
         EILIK => o.eye_style = EyeStyle::Eilik,
+        IDLE_DISPLAY => {
+            if let Some(&mode) = DISPLAYS.get(index) {
+                o.idle_display = mode;
+            }
+        }
         RADIUS => {
             if let Some(v) = [10, 14, 18, 20, 22].get(index) {
                 o.radius = *v;
             }
         }
         IDLE_WIDTH => {
-            if let Some(width) = IDLE_WIDTHS.get(index) {
+            if let Some(width) = o.idle_widths().get(index) {
                 o.idle_width = *width;
             }
         }
@@ -1040,6 +1084,7 @@ pub fn change(page: usize, id: usize, index: usize, o: &mut Options) {
         WIFI_TRANSFER => o.wifi_transfer = !o.wifi_transfer,
         WIFI_PASSIVE => o.wifi_passive = !o.wifi_passive,
         WIFI_AUTO => o.wifi_auto = !o.wifi_auto,
+        DEFAULT_RECEIVE_FOLDER => o.receive_folder.clear(),
         WIFI_ALIAS => {
             if let Some(v) = ["WinIsland PC", "Windows PC", "My PC", "Laptop"].get(index) {
                 o.wifi_alias = (*v).into();
@@ -1141,7 +1186,7 @@ fn starts_group(page: usize, i: usize) -> bool {
         || matches!(
             (page, i),
             (0, 4 | 8)
-                | (1, 1..=4)
+                | (1, 1..=5)
                 | (2, 4)
                 | (4, 2)
                 | (5, 1)
@@ -1150,14 +1195,16 @@ fn starts_group(page: usize, i: usize) -> bool {
                 | (8, 1)
                 | (9, 2)
                 | (10, 7)
+                | (11, 2 | 6)
         )
 }
 fn placement(page: usize, list: &[Row], index: usize) -> Placement {
     let rect = if page == 1 {
         match index {
-            0..=1 => bound(X + index as i32 * (HALF + 14), 254, HALF, 94),
-            2..=3 => bound(X + (index as i32 - 2) * (HALF + 14), 358, HALF, 45),
-            _ => bound(X, 434 + (index - 4) as i32 * 48, CONTENT, 48),
+            0 => bound(X, 228, CONTENT, 48),
+            1..=2 => bound(X + (index as i32 - 1) * (HALF + 14), 284, HALF, 92),
+            3..=4 => bound(X + (index as i32 - 3) * (HALF + 14), 384, HALF, 42),
+            _ => bound(X, 454 + (index - 5) as i32 * 42, CONTENT, 42),
         }
     } else {
         let mut y = 88;
@@ -1180,6 +1227,7 @@ fn placement(page: usize, list: &[Row], index: usize) -> Placement {
                 0 => 43,
                 3 => 68,
                 10 => 52,
+                11 => 58,
                 _ => 72,
             };
             rect = bound(X, y, CONTENT, h);
@@ -1453,7 +1501,7 @@ impl Settings {
             rows(self.page, o, m)
         };
         let old = ROWS.replace(list.clone());
-        let resized = PREVIEW_WIDTH.replace(o.idle_width) != o.idle_width;
+        let resized = PREVIEW_WIDTH.replace(o.display_width()) != o.display_width();
         let tint = o.eye_tint();
         let eyes_changed = EYE_TINT.replace(tint) != tint;
         let recolor = ACCENT.replace(o.accent) != o.accent;
@@ -1772,10 +1820,31 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn display_choices_keep_the_preferred_width_and_reset_with_appearance() {
+        let mut o = Options {
+            idle_width: 96,
+            ..Options::default()
+        };
+        for (i, expected) in [96, 160, 232].into_iter().enumerate() {
+            change(1, IDLE_DISPLAY, i, &mut o);
+            let list = rows(1, &o, &Model::default());
+            let mode = list.iter().find(|r| r.id == IDLE_DISPLAY).unwrap();
+            assert_eq!(mode.value, mode.choices[i]);
+            let width = list.iter().find(|r| r.id == IDLE_WIDTH).unwrap();
+            assert_eq!(width.value, format!("{expected} px"));
+            assert_eq!(width.choices[0], width.value);
+            assert_eq!(o.idle_width, 96);
+        }
+        change(1, IDLE_WIDTH, 1, &mut o);
+        assert_eq!(o.display_width(), 256);
+        change(1, RESET, 0, &mut o);
+        assert_eq!(o, Options::default());
+    }
+    #[test]
     fn width_choices_are_independent_and_reset_with_appearance() {
         let mut o = Options::default();
         change(1, WIDTH, 3, &mut o);
-        for (i, width) in IDLE_WIDTHS.iter().enumerate() {
+        for (i, width) in crate::prefs::IDLE_WIDTHS.iter().enumerate() {
             change(1, IDLE_WIDTH, i, &mut o);
             assert_eq!(o.idle_width, *width);
             assert_eq!(o.width, 380);
@@ -1888,11 +1957,17 @@ mod tests {
                     ACCENT.set(accent);
                     let options = Options {
                         accent,
+                        idle_display: match case {
+                            12 => IdleDisplay::ClockBattery,
+                            13 => IdleDisplay::Both,
+                            _ => IdleDisplay::Eyes,
+                        },
                         match_accent: case < 13,
                         eye_color: 0xffb077,
                         ..Default::default()
                     };
                     EYE_TINT.set(options.eye_tint());
+                    PREVIEW_WIDTH.set(options.display_width());
                     DRAFT.set(matches!(case, 11 | 14).then(|| picker::Draft {
                         eyes: case == 14,
                         ..picker::Draft::new(0xba75ff)

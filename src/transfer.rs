@@ -125,7 +125,11 @@ fn selection(items: &[Item]) -> Result<IDataObject> {
                     .filter(|p| p.exists())
                     .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
                 let mut id = std::ptr::null_mut();
-                SHParseDisplayName(&HSTRING::from(path), None, &mut id, 0, None)?;
+                // Shell parsing requires native separators, even for paths
+                // that Windows file I/O accepts with mixed slashes.
+                let path =
+                    std::path::absolute(path).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+                SHParseDisplayName(&HSTRING::from(path.as_path()), None, &mut id, 0, None)?;
                 ids.push(id.cast_const());
             }
             SHCreateShellItemArrayFromIDLists(&ids)?.BindToHandler(None, &BHID_DataObject)
@@ -577,6 +581,13 @@ pub fn downloads() -> Result<PathBuf> {
         )?)
     }
 }
+pub fn receive_folder(options: &Options) -> Result<PathBuf> {
+    if options.receive_folder.as_os_str().is_empty() {
+        Ok(downloads()?.join("WinIsland"))
+    } else {
+        Ok(options.receive_folder.clone())
+    }
+}
 pub fn reveal(file: &Path) {
     unsafe {
         if !file.exists() {
@@ -660,8 +671,10 @@ mod tests {
             let rules = Rules::from(&Options::default());
             assert_eq!(extract(&obj, rules), [item]);
             let root = std::env::current_dir().unwrap();
-            let batch = ["Cargo.toml", "Cargo.lock"].map(|name| Item::File(root.join(name)));
-            let outgoing = selection(&batch)?;
+            let batch =
+                ["Cargo.toml", "Cargo.lock", "src/view.rs"].map(|name| Item::File(root.join(name)));
+            let menu = crate::view::TrayMenu::default();
+            let outgoing = selection(&menu.drag_items(&batch, 0)).expect("selection");
             assert_eq!(extract(&outgoing, rules), batch);
             let dest = std::env::temp_dir().join(format!("wi-batch-copy-{}", std::process::id()));
             std::fs::create_dir(&dest).unwrap();
@@ -671,8 +684,9 @@ mod tests {
                 let copy: IFileOperation =
                     CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
                 copy.SetOperationFlags(FOF_NO_UI)?;
-                copy.CopyItems(&outgoing, &folder)?;
-                copy.PerformOperations()?;
+                copy.CopyItems(&outgoing, &folder)
+                    .expect("queue Shell copy");
+                copy.PerformOperations().expect("perform Shell copy");
             }
             for item in &batch {
                 let path = item.file_path().unwrap();

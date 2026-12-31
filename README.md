@@ -14,11 +14,17 @@ Turn on **Launch at login** once to start the island automatically. Setup preser
 
 Setup prefers your existing Companion settings and PC identity. If you used the older LocalSend edition, your preferences carry over and you'll need to pair the phone before sending. You can still use Receive on Windows with a compatible [LocalSend](https://github.com/localsend/protocol) sender.
 
+## Choose the idle display
+
+Under **Settings → Appearance → Idle display**, choose **Eyes**, **Clock & battery** or **Both**. Both centers the eyes between the clock on the left and the battery on the right. The island reserves enough width for the selected layout and hides the battery when Windows has no reading.
+
 ## Drag a download or shared file
 
 On Windows, drag the filename on a completed download or transfer into File Explorer or another app to copy it. Dragging a group copies all the files together. The originals stay where they were saved.
 
-Select **Keep** on a download or received transfer to add the files to **File tray**. This appears when file drops are enabled and the tray has room for all new files. Expand the tray to drag them one at a time.
+Select **Keep** on a download or received transfer to add the files to **File tray**. This appears when file drops are enabled and the tray has room for all new files. Images show a thumbnail when available. Other files show their Windows icons.
+
+Drag the collapsed **File tray · Drag all** row to copy every file together, including files outside the visible rows. Expand the tray to drag individual items or selected text. **Remove** affects only the named item.
 
 ## Keep a browser image in the file tray
 
@@ -33,8 +39,15 @@ Drag the picture itself onto **File tray** on the left side of the island. When 
 
 ### Send files
 
-- **Phone to PC** — Select one or more files in another Android app, choose **Share → WinIsland**, check the PC name and tap **Send**. You can also use **Send files to PC** inside WinIsland. Windows saves the files to **Downloads/WinIsland** without a Receive click. LocalSend is optional.
-- **PC to phone** — Drop files onto **Send** and choose your paired phone. Android saves files to **Downloads/WinIsland**.
+- **Phone to PC** — Select one or more files in another Android app, choose **Share → WinIsland**, check the PC name and tap **Send**. You can also use **Send files to PC** inside WinIsland. LocalSend is optional.
+- **PC to phone** — Drop files onto **Send** and choose your paired phone.
+
+Each device saves to **Downloads/WinIsland** by default. Choose a different folder on the device receiving the files.
+
+- **Windows** — Open **Settings → Phone connection → Save received files to → Choose folder**. This applies to automatic phone shares and manual Receive sessions. The Downloads watch folder stays separate.
+- **Android** — In the paired app, tap **Saves to → Choose folder**, select a writable folder and confirm access. Use **Open folder** to browse it. If Android no longer grants access, choose the folder again.
+
+Use the restore option on either device to return to its default. Existing files stay in place and a transfer already in progress keeps its original folder.
 
 Keep WinIsland running on the PC with File tray and Wi-Fi transfers enabled. **Settings → Phone connection → Auto-receive from paired phone** is on by default. Only the paired phone can send this way. The separate **Receive** action for LocalSend senders still asks for approval.
 

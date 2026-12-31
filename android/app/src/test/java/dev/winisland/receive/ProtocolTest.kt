@@ -10,8 +10,13 @@ class ProtocolTest {
     private val fp = "AB01".repeat(16)
     private val saved = ByteArrayOutputStream()
     private var millis = 0L
-    private val protocol = Protocol("{}", { peer,_ -> peer == fp }, { 1L shl 34 },
-        { item, body, _ -> copyExactly(body, saved, item.size) {} }, { millis })
+    private var folder = saved
+    private var free = 1L shl 34
+    private var released = 0
+    private val protocol = Protocol("{}", { peer,_ -> peer == fp }, {
+        val target = folder
+        Destination(free, { released++ }) { item, body, _ -> copyExactly(body, target, item.size) {} }
+    }, { millis })
 
     private fun post(route: String, data: String, length: Int = data.toByteArray().size, peer: String = fp): JSONObject {
         val text = "POST /api/localsend/v2/$route HTTP/1.1\r\nContent-Length: $length\r\n\r\n$data"
@@ -45,6 +50,31 @@ class ProtocolTest {
         assertEquals("abc",saved.toString())
         assertThrows(Rejected::class.java) { post(path,"abc") }
     }
+    @Test fun changingFolderAffectsOnlyTheNextBatch() {
+        val files = JSONObject()
+        for (id in listOf("0","1")) files.put(id, JSONObject().put("id",id)
+            .put("size",3).put("fileName","notes.txt"))
+        val response = post("prepare-upload",JSONObject().put("info",JSONObject().put("fingerprint",fp))
+            .put("files",files).toString())
+        post(route(response),"one")
+        assertEquals(0,released)
+        folder = ByteArrayOutputStream()
+        post("upload?sessionId=" + response.getString("sessionId") + "&fileId=1&token=" +
+            response.getJSONObject("files").getString("1"),"two")
+        assertEquals(1,released)
+        post(route(prepare()),"new")
+        assertEquals(2,released)
+        assertEquals("onetwo",saved.toString())
+        assertEquals("new",folder.toString())
+    }
+    @Test fun storageCheckUsesTheSelectedDestination() {
+        free = 8_388_608L
+        assertEquals(507, assertThrows(Rejected::class.java) { prepare() }.status)
+        assertEquals(1,released)
+        free += 3
+        post(route(prepare()),"abc")
+        assertEquals("abc",saved.toString())
+    }
     @Test fun rejectsPathsAndNegativeSizes() {
         for (bad in listOf("../x","..","a/b","a\\b","A\u0000B","","\u202etest","x".repeat(241))) {
             assertThrows(Rejected::class.java) { prepare(bad) }
@@ -66,10 +96,21 @@ class ProtocolTest {
         val next = route(prepare())
         millis = 120001
         assertThrows(Rejected::class.java) { post(next,"abc") }
+        assertEquals(2,released)
+    }
+    @Test fun releasesReplacedAndDisconnectedBatchesOnce() {
+        prepare()
+        prepare()
+        assertEquals(1,released)
+        protocol.close()
+        protocol.close()
+        assertEquals(2,released)
+        assertEquals(503,assertThrows(Rejected::class.java) { prepare() }.status)
     }
     @Test fun cancelRemovesBatch() {
         val response = prepare()
         post("cancel?sessionId="+response.getString("sessionId"),"")
+        assertEquals(1,released)
         assertThrows(Rejected::class.java) { post(route(response),"abc") }
     }
     @Test fun zeroBytes() {

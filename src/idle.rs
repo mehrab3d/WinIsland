@@ -1,5 +1,54 @@
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::{
+    Foundation::{POINT, RECT, SYSTEMTIME},
+    System::Power::SYSTEM_POWER_STATUS,
+};
 use winisland::{Spring, SpringPreset};
+
+#[derive(Default, Clone, PartialEq)]
+pub struct Status {
+    pub time: String,
+    pub battery: Option<(u8, bool)>,
+    pub percent: bool,
+    pub bolt: bool,
+}
+
+impl Status {
+    pub fn read(
+        now: SYSTEMTIME,
+        power: Option<SYSTEM_POWER_STATUS>,
+        o: &crate::prefs::Options,
+    ) -> (Self, u64) {
+        let hour = now.wHour;
+        let mut time = if o.military {
+            format!("{hour:02}:{:02}", now.wMinute)
+        } else {
+            format!("{}:{:02}", (hour + 11) % 12 + 1, now.wMinute)
+        };
+        let seconds_left = if o.seconds {
+            time.push_str(&format!(":{:02}", now.wSecond));
+            1
+        } else {
+            60 - now.wSecond
+        };
+        if !o.military {
+            time.push_str(if hour < 12 { " AM" } else { " PM" });
+        }
+        let battery = power.and_then(|p| {
+            (p.BatteryFlag & 128 == 0 && p.BatteryLifePercent <= 100)
+                .then_some((p.BatteryLifePercent, p.BatteryFlag & 8 != 0))
+        });
+        let delay = u64::from(seconds_left) * 1000 - u64::from(now.wMilliseconds);
+        (
+            Self {
+                time,
+                battery,
+                percent: o.percent,
+                bolt: o.bolt,
+            },
+            delay,
+        )
+    }
+}
 
 pub fn inside_edge(pt: POINT, strip: RECT, island: RECT) -> bool {
     let in_body =
@@ -370,6 +419,38 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn status_uses_real_levels_and_wakes_on_a_clock_boundary() {
+        let mut now = SYSTEMTIME {
+            wMinute: 3,
+            wSecond: 41,
+            wMilliseconds: 235,
+            ..Default::default()
+        };
+        let mut power = SYSTEM_POWER_STATUS {
+            BatteryFlag: 9,
+            BatteryLifePercent: 90,
+            ..Default::default()
+        };
+        let mut o = crate::prefs::Options::default();
+        let (s, delay) = Status::read(now, Some(power), &o);
+        assert_eq!(s.time, "12:03 AM");
+        assert_eq!(delay, 18_765);
+        assert_eq!(s.battery, Some((90, true)));
+        now.wHour = 12;
+        assert_eq!(Status::read(now, None, &o).0.time, "12:03 PM");
+        for (flag, pct) in [(128, 0), (255, 100), (1, 255)] {
+            power.BatteryFlag = flag;
+            power.BatteryLifePercent = pct;
+            assert_eq!(Status::read(now, Some(power), &o).0.battery, None);
+        }
+        o.military = true;
+        o.seconds = true;
+        now.wHour = 23;
+        let (s, delay) = Status::read(now, None, &o);
+        assert_eq!(s.time, "23:03:41");
+        assert_eq!(delay, 765);
+    }
     #[test]
     fn idle_content_returns_when_the_compact_shell_fits() {
         for preset in [

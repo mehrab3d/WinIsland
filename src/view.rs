@@ -2,7 +2,7 @@
 use crate::{
     audio::Snapshot,
     localsend::{ShareSnapshot, ShareState},
-    prefs::Options,
+    prefs::{IdleDisplay, Options},
     transfer::{DropZone, Item},
 };
 use std::{borrow::Cow, path::PathBuf};
@@ -241,6 +241,30 @@ impl TrayMenu {
     pub fn toggle(&mut self) {
         self.expanded = !self.expanded;
     }
+    // A folded row represents every file, including temporary browser images.
+    // Plain text and raw clipboard data have their own, single-item OLE formats.
+    fn batch(&self, tray: &[Item]) -> Option<(usize, usize)> {
+        if self.expanded {
+            return None;
+        }
+        let mut files = tray
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.file_path().is_some());
+        let (first, _) = files.next()?;
+        let count = 1 + files.count();
+        (count > 1).then_some((first, count))
+    }
+    pub fn drag_items(&self, tray: &[Item], index: usize) -> Vec<Item> {
+        if self.batch(tray).is_some_and(|(first, _)| index == first) {
+            tray.iter()
+                .filter(|item| item.file_path().is_some())
+                .cloned()
+                .collect()
+        } else {
+            tray.get(index).cloned().into_iter().collect()
+        }
+    }
     pub fn scroll(&mut self, steps: i32, list: &TrayList) -> bool {
         let old = self.first;
         self.first = self
@@ -276,6 +300,8 @@ impl TrayList {
 #[derive(Default, Clone, PartialEq)]
 pub struct View {
     pub accent: u32,
+    pub idle_display: IdleDisplay,
+    pub status: crate::idle::Status,
     pub lines: Vec<Line>,
     pub list: TrayList,
     pub bubble: Option<Line>,
@@ -415,6 +441,7 @@ impl View {
         let accent = o.accent.foreground();
         let mut v = Self {
             accent,
+            idle_display: o.idle_display,
             focus,
             transient: alert.is_some() || drag != DropZone::None,
             // Keep the drop surface attached to the bezel during the drag.
@@ -928,14 +955,21 @@ impl View {
         let room = work_height - base - if self.floating { 24. } else { 14. };
         let count = (1 + (room.max(0.) / ITEM_HEIGHT) as usize).min(tray.len());
         menu.first = menu.first.min(tray.len() - count);
-        let first = menu.first;
+        let first = if let Some((first, count)) = menu.batch(tray) {
+            summary.label = format!("File tray · Drag all {count}");
+            first
+        } else if menu.expanded {
+            menu.first
+        } else {
+            0
+        };
         summary.sub = tray[first].label();
         summary.primary = Action::File(first);
         if let Some((_, action)) = summary.buttons.last_mut() {
             *action = Action::Remove(first);
         }
         let mut rows = Vec::with_capacity(count - 1);
-        for (index, item) in tray.iter().enumerate().skip(first + 1).take(count - 1) {
+        for (index, item) in tray.iter().enumerate().skip(menu.first + 1).take(count - 1) {
             let mut row = Line::new(item.label(), 0xaebac4);
             row.row = Row::Tray;
             row.primary = Action::File(index);
@@ -982,7 +1016,7 @@ impl View {
             );
         }
         match self.lines.first().map(|l| l.row) {
-            None if self.shows_eyes(false) => (f64::from(options.idle_width), 38.),
+            None if self.is_idle(false) => (f64::from(options.display_width()), 38.),
             Some(Row::Tray | Row::Share) => (216., 42.),
             Some(Row::Focus) => (207., 42.),
             Some(Row::Song {
@@ -992,6 +1026,12 @@ impl View {
         }
     }
     pub fn shows_eyes(&self, open: bool) -> bool {
+        self.idle_display != IdleDisplay::ClockBattery && self.is_idle(open)
+    }
+    pub fn shows_status(&self, open: bool) -> bool {
+        self.idle_display != IdleDisplay::Eyes && self.is_idle(open)
+    }
+    pub fn is_idle(&self, open: bool) -> bool {
         !open
             && self.lines.is_empty()
             && self.card.is_none()
@@ -1467,11 +1507,39 @@ mod tests {
     }
 
     #[test]
+    fn folded_drag_collects_files_across_pages_and_keeps_remove_individual() {
+        let mut items = tray_items(11);
+        items.insert(0, Item::Text("Loose note".into()));
+        let mut menu = TrayMenu {
+            expanded: true,
+            first: 6,
+        };
+        let open = tray_view(&items, &mut menu, true, 200.);
+        assert_eq!(open.lines[0].primary, Action::File(6));
+        assert_eq!(menu.drag_items(&items, 6), items[6..7]);
+        assert_eq!(menu.drag_items(&items, 7), items[7..8]);
+        menu.toggle();
+        let folded = tray_view(&items, &mut menu, true, 200.);
+        assert!(folded.lines[0].label.contains("Drag all 11"));
+        assert_eq!(controls(&folded)[4].action, Action::File(1));
+        assert_eq!(controls(&folded)[5].action, Action::Remove(1));
+        assert_eq!(menu.drag_items(&items, 1), items[1..]);
+        let snapshot = menu.drag_items(&items, 1);
+        menu.remove(&mut items, 1);
+        assert_eq!(snapshot.len(), 11);
+        assert_eq!(items.len(), 11);
+        assert_eq!(items[0].label(), "Loose note");
+        assert_eq!(items[1].label(), "file-1.pdf");
+        assert_eq!(menu.drag_items(&items[..2], 0), items[..1]);
+        assert_eq!(menu.drag_items(&items[1..2], 0), items[1..2]);
+    }
+    #[test]
     fn tray_shows_each_item_once_and_targets_the_correct_row() {
         for n in [2, 6, 10, 12] {
             let items = tray_items(n);
             let mut menu = TrayMenu::default();
             let closed = tray_view(&items, &mut menu, true, 750.);
+            assert_eq!(menu.drag_items(&items, 0), items);
             assert_eq!(closed.size(true, &Default::default()).1, 106.);
             assert_eq!(
                 controls(&closed)
@@ -1504,6 +1572,7 @@ mod tests {
                 let file = areas[4 + i * 2];
                 let remove = areas[5 + i * 2];
                 assert_eq!(file.action, Action::File(i));
+                assert_eq!(menu.drag_items(&items, i), items[i..=i]);
                 assert_eq!(remove.action, Action::Remove(i));
                 assert_eq!(file.y + file.h / 2., remove.y + remove.h / 2.);
                 assert!(file.x + file.w <= remove.x);

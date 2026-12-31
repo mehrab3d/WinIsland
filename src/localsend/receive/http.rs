@@ -177,7 +177,7 @@ impl Server {
                 if let Err(code) = result {
                     self.session.fail(match code {
                         422 => "Checksum mismatch",
-                        500 => "Can't save in Downloads",
+                        500 => "Check save folder and space",
                         _ => "Transfer interrupted",
                     });
                 }

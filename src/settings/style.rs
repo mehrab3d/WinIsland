@@ -28,7 +28,7 @@ const NOTES: [&str; 12] = [
     "Input device, activity and mute controls",
     "Folder monitoring and file actions",
     "Timers, charging and headphone alerts",
-    "Only sending files to Android requires pairing.",
+    "Pair a phone and choose where this PC saves transfers.",
 ];
 type BoxF = [f32; 4];
 fn rect([x, y, w, h]: BoxF) -> D2D_RECT_F {
@@ -348,9 +348,7 @@ impl Canvas {
                     false,
                 );
                 self.preview(x + w - 206., 104., tint);
-                for (title, dx, y) in [("Idle eyes", 0., 223.), ("Island size", 0., 404.)] {
-                    self.text(title, [x + dx + 3., y, 180., 28.], FG, Label, false);
-                }
+                self.text("Island size", [x + 3., 426., 180., 28.], FG, Label, false);
             }
         }
     }

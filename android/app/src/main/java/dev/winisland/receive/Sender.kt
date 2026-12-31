@@ -65,7 +65,7 @@ internal fun readReply(input: InputStream): ByteArray {
                 200 -> Unit
                 409 -> throw ShareProblem("Your PC is receiving another transfer. Try again shortly.")
                 400 -> throw ShareProblem("Your PC could not read this file. Check the name and try again.")
-                500 -> throw ShareProblem("Check free space and the Downloads folder on your PC.")
+                500 -> throw ShareProblem("Check free space and the save folder on your PC.")
                 else -> throw ShareProblem("Your PC declined the transfer. Check Phone connection in WinIsland.")
             }
             val size = length ?: throw IOException()

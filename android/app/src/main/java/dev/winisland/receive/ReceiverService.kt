@@ -220,12 +220,17 @@ class ReceiverService : Service() {
                     else settings.edit().putString("pin",peer).putString("pc",alias).commit()
                 }
             }, {
-                val volume = Environment.getExternalStorageDirectory()
-                val storage = getSystemService(android.os.storage.StorageManager::class.java)
-                runCatching { storage.getAllocatableBytes(storage.getUuidForPath(volume)) }
-                    .getOrElse { StatFs(volume.absolutePath).availableBytes }
-            },
-                { item, body, cancelled -> save(item,body,serial) { cancelled() || !alive || serial != generation } })
+                val folder = ReceiveFolder.begin(this)
+                val free = try {
+                    folder.available(this)
+                } catch (_: Exception) {
+                    ReceiveFolder.end(this,folder)
+                    folderUnavailable(folder)
+                }
+                Destination(free, { ReceiveFolder.end(this,folder) }) { item, body, cancelled ->
+                    save(folder,item,body,serial) { cancelled() || !alive || serial != generation }
+                }
+            })
         }) { submit { if (serial == generation) retry(serial) } }
     }
 
@@ -264,34 +269,30 @@ class ReceiverService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun completed(name: String, uri: Uri, mime: String) {
+    private fun completed(name: String, uri: Uri, mime: String, folder: ReceiveFolder) {
         val action = Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         val open = PendingIntent.getActivity(this,2,Intent.createChooser(action,"Open file"),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         if (notices.areNotificationsEnabled()) notices.notify(2, Notification.Builder(this,"files")
-            .setSmallIcon(R.drawable.ic_receive).setContentTitle("Saved to Downloads / WinIsland")
+            .setSmallIcon(R.drawable.ic_receive).setContentTitle("Saved to " + folder.label)
             .setContentText(name).setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(open)
             .setAutoCancel(true).build())
     }
 
-    private fun save(item: Item, body: InputStream, serial: Int, cancelled: () -> Boolean) {
+    private fun folderUnavailable(folder: ReceiveFolder): Nothing {
+        if (folder.tree == ReceiveFolder.current(this).tree) settings.edit().putBoolean("folderError",true).apply()
+        throw Rejected(500,"Check the save folder on your phone")
+    }
+
+    private fun save(folder: ReceiveFolder, item: Item, body: InputStream, serial: Int, cancelled: () -> Boolean) {
         val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"WinIsland:upload")
         lock.acquire(30 * 60 * 1000L)
-        var partial: Uri? = null
         try {
             val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(item.name.substringAfterLast('.', "").lowercase())
                 ?: "application/octet-stream"
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME,item.name)
-                put(MediaStore.MediaColumns.MIME_TYPE,mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS + "/WinIsland/")
-                put(MediaStore.MediaColumns.IS_PENDING,1)
-            }
-            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,values) ?: throw IOException()
-            partial = uri
             var last = 0L
-            contentResolver.openOutputStream(uri,"w")?.use { out ->
+            val uri = folder.write(contentResolver,item.name,mime) { out ->
                 copyExactly(body,out,item.size) { bytes ->
                     if (cancelled()) throw IOException("Cancelled")
                     val now = SystemClock.elapsedRealtime()
@@ -301,21 +302,22 @@ class ReceiverService : Service() {
                         last = now
                     }
                 }
-            } ?: throw IOException()
-            if (cancelled()) throw IOException("Cancelled")
-            values.clear()
-            values.put(MediaStore.MediaColumns.IS_PENDING,0)
-            if (contentResolver.update(uri,values,null,null) != 1) throw IOException()
-            partial = null
+                if (cancelled()) throw IOException("Cancelled")
+            }
             val name = runCatching {
                 contentResolver.query(uri,arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),null,null,null)
                     ?.use { if (it.moveToFirst()) it.getString(0) else null }
             }.getOrNull() ?: item.name
             settings.edit().putString("last",name).putString("uri",uri.toString())
+                .putString("lastTree",folder.tree?.toString()).putString("lastFolder",folder.label)
+                .apply { if (folder.tree == ReceiveFolder.current(this@ReceiverService).tree) remove("folderError") }
                 .putString("mime",mime).putLong("size",item.size).putLong("time",System.currentTimeMillis()).apply()
-            runCatching { completed(name,uri,mime) }
+            runCatching { completed(name,uri,mime,folder) }
+        } catch (_: SecurityException) {
+            folderUnavailable(folder)
+        } catch (_: java.io.FileNotFoundException) {
+            folderUnavailable(folder)
         } finally {
-            partial?.let { runCatching { contentResolver.delete(it,null,null) } }
             if (lock.isHeld) lock.release()
             publish(Phase.READY,serial)
         }

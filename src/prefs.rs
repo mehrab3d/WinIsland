@@ -18,6 +18,15 @@ use winisland::SpringPreset;
 pub const IDLE_WIDTHS: [u16; 10] = [96, 112, 128, 144, 160, 184, 208, 232, 256, 280];
 pub const DEFAULT_IDLE_WIDTH: u16 = 208;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleDisplay {
+    #[default]
+    Eyes,
+    ClockBattery,
+    Both,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reduced {
@@ -71,11 +80,12 @@ pub struct Options {
     pub check_updates: bool,
     pub accent: Accent,
     pub position: Position,
+    pub idle_display: IdleDisplay,
     pub eye_style: EyeStyle,
     pub match_accent: bool,
     pub eye_color: u32,
     pub idle_width: u16,
-    // Keep reading the former clock and battery fields in older settings files.
+    // Older settings also stored separate clock and battery visibility flags.
     pub military: bool,
     pub battery: bool,
     pub hide_full: bool,
@@ -117,6 +127,7 @@ pub struct Options {
     pub device: String,
     pub names: bool,
     pub folder: PathBuf,
+    pub receive_folder: PathBuf,
     pub open_file: bool,
     pub countdown: bool,
     pub dial: bool,
@@ -138,6 +149,7 @@ impl Default for Options {
             check_updates: true,
             accent: Accent::default(),
             position: Position::Center,
+            idle_display: IdleDisplay::Eyes,
             eye_style: EyeStyle::default(),
             match_accent: true,
             eye_color: DEFAULT_EYE_COLOR,
@@ -183,6 +195,7 @@ impl Default for Options {
             device: String::new(),
             names: true,
             folder: PathBuf::new(),
+            receive_folder: PathBuf::new(),
             open_file: false,
             countdown: true,
             dial: true,
@@ -200,6 +213,21 @@ impl Default for Options {
     }
 }
 impl Options {
+    // Preserve a preferred narrow width when temporarily switching to a layout
+    // that needs space for the time, a full charge and the eyes' sideways gaze.
+    pub fn idle_widths(&self) -> &'static [u16] {
+        let minimum = match (self.idle_display, self.seconds) {
+            (IdleDisplay::Eyes, _) => 96,
+            (IdleDisplay::ClockBattery, false) => 160,
+            (IdleDisplay::ClockBattery, true) => 184,
+            (IdleDisplay::Both, false) => 232,
+            (IdleDisplay::Both, true) => 256,
+        };
+        &IDLE_WIDTHS[IDLE_WIDTHS.partition_point(|w| *w < minimum)..]
+    }
+    pub fn display_width(&self) -> u16 {
+        self.idle_width.max(self.idle_widths()[0])
+    }
     pub fn eye_tint(&self) -> u32 {
         if self.match_accent {
             self.accent.foreground()
@@ -280,6 +308,7 @@ impl Options {
             || !(1..=12).contains(&o.limit)
             || o.expiry > 3600
             || (!o.folder.as_os_str().is_empty() && !o.folder.is_absolute())
+            || (!o.receive_folder.as_os_str().is_empty() && !o.receive_folder.is_absolute())
             || o.device.len() > 1024
             || o.wifi_alias.is_empty()
             || o.wifi_alias.len() > 48
@@ -410,9 +439,27 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn receive_folder_is_independent_of_download_monitoring() {
+        let mut o = Options::decode(br#"{"version":4}"#).unwrap();
+        assert!(o.receive_folder.as_os_str().is_empty());
+        o.folder = r"C:\Watch".into();
+        o.receive_folder = r"D:\Inbox".into();
+        assert_eq!(
+            Options::decode(&serde_json::to_vec(&o).unwrap()),
+            Some(o.clone())
+        );
+        assert_eq!(
+            crate::transfer::receive_folder(&o).unwrap(),
+            o.receive_folder
+        );
+        o.receive_folder = "relative".into();
+        assert!(Options::decode(&serde_json::to_vec(&o).unwrap()).is_none());
+    }
+    #[test]
     fn idle_style_survives_upgrade_and_round_trip() {
         let mut o = Options::decode(br#"{"version":4,"clock":false,"battery":true,"military":true,"seconds":true,"percent":false,"bolt":false,"width":380}"#).unwrap();
         assert_eq!(o.eye_style, EyeStyle::Vector);
+        assert_eq!(o.idle_display, IdleDisplay::Eyes);
         assert!(o.check_updates);
         o.check_updates = false;
         assert_eq!(o.width, 380);
@@ -423,6 +470,7 @@ mod tests {
         o.eye_color = 0xffbbaa;
         assert_eq!(o.eye_tint(), 0xffbbaa);
         o.idle_width = 112;
+        o.idle_display = IdleDisplay::Both;
         o.eye_style = EyeStyle::Eilik;
         let json = serde_json::to_vec(&o).unwrap();
         assert_eq!(Options::decode(&json), Some(o));

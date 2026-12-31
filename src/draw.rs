@@ -17,6 +17,8 @@ use windows::{
     core::{Error, Result, w},
 };
 use windows_numerics::Vector2;
+mod previews;
+pub use previews::READY as PREVIEWS_READY;
 mod shadow;
 mod update;
 use crate::{
@@ -147,9 +149,11 @@ pub struct Painter {
     dash: ID2D1StrokeStyle,
     text: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    badge: IDWriteTextFormat,
     surface: Surface,
     pub scale: f32,
     shadow: shadow::Shadow,
+    previews: previews::Previews,
     pub area: RECT,
     pub scene: Scene,
     pub press: Option<(usize, crate::view::Action, f32)>,
@@ -212,9 +216,11 @@ impl Painter {
                 dash,
                 text,
                 small,
+                badge: format(8.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 surface,
                 scale,
                 shadow: shadow::Shadow::new(scale, 360.)?,
+                previews: Default::default(),
                 area: work_area(),
                 scene: Scene::default(),
                 press: None,
@@ -559,6 +565,13 @@ impl Painter {
             }
             left += 60.;
         }
+        if let Action::File(index) = l.primary
+            && !self.scene.exiting()
+        {
+            let name = if l.sub.is_empty() { &l.label } else { &l.sub };
+            self.tray_preview(index, name, left, y, a)?;
+            left += previews::PREVIEW_SIZE + 8.;
+        }
         if right <= left + 8. {
             return Ok(());
         }
@@ -575,7 +588,11 @@ impl Painter {
         }
         self.color(l.tint, a);
         self.label(
-            &view::short(&l.label, max),
+            &if file {
+                l.label.clone()
+            } else {
+                view::short(&l.label, max)
+            },
             &self.text,
             rect(
                 left,
@@ -849,6 +866,79 @@ impl Painter {
         }
         Ok(())
     }
+    fn idle_status(&self, area: D2D_RECT_F, a: f32, eyes: bool) -> Result<()> {
+        let status = &self.scene.displayed().status;
+        let y = (area.top + area.bottom) * 0.5;
+        let center = (area.left + area.right) * 0.5;
+        let gap = if eyes { 38. } else { 2. };
+        let inset = ((center - area.left) - gap - 62.).clamp(9., 16.);
+        let centered = !eyes && status.battery.is_none();
+        self.color(0xf6f7fa, a);
+        self.label(
+            &status.time,
+            &self.text,
+            if centered {
+                area
+            } else {
+                rect(area.left + inset, area.top, center - gap, area.bottom)
+            },
+            if centered {
+                DWRITE_TEXT_ALIGNMENT_CENTER
+            } else {
+                DWRITE_TEXT_ALIGNMENT_LEADING
+            },
+        )?;
+        let Some((pct, charging)) = status.battery else {
+            return Ok(());
+        };
+        let x = area.right - inset - 24.;
+        if x < center + gap {
+            return Ok(());
+        }
+        if status.percent && x > center + gap + 30. {
+            self.label(
+                &format!("{pct}%"),
+                &self.small,
+                rect(center + gap, area.top, x - 5., area.bottom),
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+            )?;
+        }
+        let color = if charging {
+            0x6ee7a4
+        } else if pct <= 20 {
+            0xff716b
+        } else {
+            0xf0f3f5
+        };
+        let (t, ink) = (&self.target, &self.ink);
+        unsafe {
+            self.color(0xffffff, a * 0.65);
+            t.DrawRoundedRectangle(
+                &round(rect(x + 0.5, y - 5.5, x + 21.5, y + 5.5), 3.),
+                ink,
+                1.,
+                None,
+            );
+            t.FillRoundedRectangle(&round(rect(x + 23., y - 2.2, x + 24.5, y + 2.2), 0.7), ink);
+            self.color(color, a);
+            if pct > 0 {
+                let fill = (18. * pct as f32 / 100.).max(1.);
+                t.FillRoundedRectangle(
+                    &round(rect(x + 2., y - 4., x + 2. + fill, y + 4.), 1.5),
+                    ink,
+                );
+            }
+            if charging && status.bolt {
+                for (rgb, width) in [(color, 3.2), (0x091a13, 1.5)] {
+                    self.color(rgb, a);
+                    t.DrawLine(pt(x + 12.5, y - 5.), pt(x + 9., y + 0.4), ink, width, None);
+                    t.DrawLine(pt(x + 8.5, y), pt(x + 13.5, y), ink, width, None);
+                    t.DrawLine(pt(x + 13., y - 0.4), pt(x + 9.5, y + 5.), ink, width, None);
+                }
+            }
+        }
+        Ok(())
+    }
     fn live(&self, layout: Layout, eyes: &Eyes) -> Result<()> {
         let scene = &self.scene;
         let v = scene.displayed();
@@ -958,13 +1048,18 @@ impl Painter {
                 (a, dy)
             };
             self.line(l, rect(left, dy, left + w, h + dy), a, false)?;
-        } else if a > 0. && v.shows_eyes(s.open) {
-            eyes.draw(
-                &self.target,
-                pt(left + w * 0.5, h * 0.5),
-                0.36 * (h / 38.).min(1.),
-                a,
-            )?;
+        } else if a > 0. && v.is_idle(s.open) {
+            if v.shows_status(s.open) {
+                self.idle_status(rect(left, 0., left + w, h), a, v.shows_eyes(s.open))?;
+            }
+            if v.shows_eyes(s.open) {
+                eyes.draw(
+                    &self.target,
+                    pt(left + w * 0.5, h * 0.5),
+                    0.36 * (h / 38.).min(1.),
+                    a,
+                )?;
+            }
         }
         if let Some(l) = &v.bubble {
             let p = layout.bubble;
@@ -1135,7 +1230,7 @@ impl Painter {
 mod tests {
     use super::*;
     use crate::{eyes::EyeStyle, idle, view::View};
-    fn pixels(p: &Painter) -> Vec<u32> {
+    pub(super) fn pixels(p: &Painter) -> Vec<u32> {
         unsafe {
             let _ = GdiFlush();
             let count = p.surface.bounds.right as usize * p.surface.bounds.bottom as usize;
@@ -1196,6 +1291,58 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn idle_display_modes_keep_eyes_centered_and_indicators_separate() -> Result<()> {
+        use crate::prefs::{IdleDisplay, Options};
+        for dpi in [96, 120, 144, 192] {
+            let mut p = Painter::new(dpi)?;
+            for mode in [
+                IdleDisplay::Eyes,
+                IdleDisplay::ClockBattery,
+                IdleDisplay::Both,
+            ] {
+                let o = Options {
+                    idle_display: mode,
+                    idle_width: 96,
+                    ..Options::default()
+                };
+                let v = View {
+                    idle_display: mode,
+                    status: idle::Status {
+                        time: "12:58 PM".into(),
+                        battery: Some((100, true)),
+                        percent: true,
+                        bolt: true,
+                    },
+                    ..Default::default()
+                };
+                assert!(!v.shows_status(true) && !v.shows_eyes(true));
+                let mut m = idle::Motion::default();
+                m.prepare_idle(o.display_width());
+                let s = m.step(0.);
+                p.scene.update(v, &m, false);
+                p.paint(s, &Eyes::default())?;
+                let frame = pixels(&p);
+                capture(&p, &format!("idle-{mode:?}-{dpi}"));
+                let center = p.layout(s).left + s.width * 0.5;
+                let has_ink = |start: f32, end: f32| {
+                    let left = ((center + start) * p.scale) as usize;
+                    let right = ((center + end) * p.scale) as usize;
+                    frame
+                        .chunks_exact(p.surface.bounds.right as usize)
+                        .any(|row| row[left..right].iter().any(|px| px & 255 > 100))
+                };
+                assert_eq!(has_ink(-s.width / 2., -38.), mode != IdleDisplay::Eyes);
+                assert_eq!(has_ink(38., s.width / 2.), mode != IdleDisplay::Eyes);
+                p.paint(s, &Eyes::new(EyeStyle::Eilik))?;
+                assert_eq!(frame != pixels(&p), mode != IdleDisplay::ClockBattery);
+                p.scene.view.status.battery = None;
+                p.paint(s, &Eyes::default())?;
+                capture(&p, &format!("no-battery-{mode:?}-{dpi}"));
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn only_compact_frames_draw_eyes() -> Result<()> {
         let p = Painter::new(120)?;
@@ -1371,7 +1518,7 @@ mod tests {
         Ok(())
     }
 
-    fn capture(p: &Painter, name: &str) {
+    pub(super) fn capture(p: &Painter, name: &str) {
         if let Ok(root) = std::env::var("WINISLAND_CAPTURE_DIR") {
             let w = p.surface.bounds.right;
             let h = p.surface.bounds.bottom;

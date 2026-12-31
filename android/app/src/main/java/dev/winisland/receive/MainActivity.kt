@@ -89,6 +89,28 @@ internal class IslandMark @JvmOverloads constructor(context: Context, val ready:
 }
 
 class MainActivity : ComponentActivity() {
+    private val chooseFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree != null) selectFolder(tree)
+    }
+
+    private fun selectFolder(tree: Uri?) {
+        val app = applicationContext
+        kotlin.concurrent.thread(name = "WinIsland folder") {
+            val result = runCatching { ReceiveFolder.select(app,tree) }
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing) {
+                    if (result.isFailure) tell("Can't save here. Choose a writable folder on your phone.")
+                    else refresh()
+                }
+            }
+        }
+    }
+
+    private fun openFolder(folder: ReceiveFolder) {
+        runCatching { startActivity(folder.open()) }
+            .onFailure { tell("Open " + folder.label + " in your Files app.") }
+    }
+
     private val pick = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) startActivity(Intent(this, ShareActivity::class.java)
             .setAction(Intent.ACTION_SEND_MULTIPLE).setType("*/*")
@@ -196,7 +218,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var page: LinearLayout
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _,key ->
         if (key == "available") updateLabel()
-        if (key in setOf("pin","alias","time","pc")) refresh()
+        if (key in setOf("pin","alias","time","pc",FOLDER_KEY,"folderError")) refresh()
     }
     // Rebuilding the page removes the touched View. Keep it alive through
     // ACTION_UP, including the click Android posts for a fast tap.
@@ -227,6 +249,12 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            val app = applicationContext
+            kotlin.concurrent.thread(name = "WinIsland folders") {
+                runCatching { ReceiveFolder.clearUnusedGrants(app) }
+            }
+        }
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
         val scroll = IslandScroll(this).apply {
             isFillViewport = true
@@ -427,8 +455,40 @@ class MainActivity : ComponentActivity() {
             label("TRUSTED PC",12,mint,bold = true).letterSpacing = .1f
             label(pc,17,white,7,true)
             label(pin.take(16).chunked(4).joinToString(" "),14,subtle,3).typeface = Typeface.MONOSPACE
-            label("SAVES TO",12,mint,19,true).letterSpacing = .1f
-            label("Downloads / WinIsland",16,white,6)
+        }
+        val folder = ReceiveFolder.current(this@MainActivity)
+        card {
+            label("SAVES TO",12,mint,bold = true).letterSpacing = .1f
+            label(folder.label,17,white,7,true).apply {
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+            }
+            if (settings.getBoolean("folderError",false)) {
+                label("Can't save here. Check storage or choose a folder again.",14,Color.rgb(255,172,149),6)
+            }
+            val actions = LinearLayout(this@MainActivity)
+            fun action(title: String, click: () -> Unit) {
+                actions.addView(Button(this@MainActivity).apply {
+                    text = title
+                    styleAction(false)
+                    textSize = 15f
+                    setTextColor(mint)
+                    setPadding(dp(4),0,dp(4),0)
+                    tapSurface(fill = bg, radius = 13)
+                    setOnClickListener { click() }
+                },LinearLayout.LayoutParams(0,-2,1f).apply { if (actions.childCount > 0) marginStart = dp(10) })
+            }
+            action("Choose folder") {
+                runCatching { chooseFolder.launch(folder.tree) }
+                    .onFailure { tell("No folder picker is available on this phone.") }
+            }
+            action("Open folder") { openFolder(folder) }
+            place(actions,14)
+            if (folder.tree != null) label("Restore Downloads / WinIsland",14,subtle,6,center = true).apply {
+                minHeight = dp(48)
+                tapSurface()
+                setOnClickListener { selectFolder(null) }
+            }
         }
         val limited = restricted
         val allowed = batteryAllowed
@@ -484,9 +544,6 @@ class MainActivity : ComponentActivity() {
         val uri = Uri.parse(settings.getString("uri",""))
         val action = Intent(Intent.ACTION_VIEW).setDataAndType(uri,settings.getString("mime","application/octet-stream"))
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        runCatching { startActivity(action) }.onFailure {
-            runCatching { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
-                .onFailure { tell("Look in Downloads / WinIsland") }
-        }
+        runCatching { startActivity(action) }.onFailure { openFolder(ReceiveFolder.last(this)) }
     }
 }

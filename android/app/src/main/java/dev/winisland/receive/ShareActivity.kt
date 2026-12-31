@@ -143,7 +143,7 @@ class ShareActivity : Activity() {
                 title.text = "Send to $pc?"
                 val total = Formatter.formatShortFileSize(this, selection.sumOf { it.size })
                 val more = if (selection.size > 3) "\n+ " + (selection.size - 3) + " more" else ""
-                detail.text = selection.take(3).joinToString("\n") { it.name } + more + "\n\n$total  ·  Downloads / WinIsland"
+                detail.text = selection.take(3).joinToString("\n") { it.name } + more + "\n\n$total"
                 primary.visibility = View.VISIBLE
                 primary.text = if (selection.size == 1) "Send file" else "Send " + selection.size + " files"
                 primary.setOnClickListener { send(selection) }
@@ -183,7 +183,7 @@ class ShareActivity : Activity() {
                 val error = result.exceptionOrNull()
                 if (error == null) {
                     title.text = if (files.size == 1) "File sent" else "Sent " + files.size + " files"
-                    detail.text = "Saved to Downloads / WinIsland on your PC."
+                    detail.text = "Saved to the folder selected on your PC."
                     cancel.visibility = View.GONE
                     primary.text = "Done"
                     primary.visibility = View.VISIBLE

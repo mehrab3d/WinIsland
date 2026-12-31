@@ -46,7 +46,8 @@ use windows::{
         Foundation::*,
         Graphics::Dwm::DwmFlush,
         System::{
-            LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64,
+            LibraryLoader::GetModuleHandleW,
+            SystemInformation::{GetLocalTime, GetTickCount64},
             Threading::CreateMutexW,
         },
         UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
@@ -256,6 +257,7 @@ impl App {
             let mut replacement = Painter::new(unsafe { GetDpiForWindow(self.window) })?;
             replacement.scene = std::mem::take(&mut self.painter.scene);
             replacement.top_inset = self.painter.top_inset;
+            replacement.sync_previews(self.window, &self.tray);
             self.painter = replacement;
             self.painter
                 .present(self.window, self.shade, shape, &self.eyes, pos, retreat)?;
@@ -456,9 +458,9 @@ impl App {
         if show {
             if self.alert.is_none()
                 && self.drag == transfer::DropZone::None
-                && self.painter.scene.view.shows_eyes(self.motion.open)
+                && self.painter.scene.view.is_idle(self.motion.open)
             {
-                self.motion.prepare_idle(self.options.idle_width);
+                self.motion.prepare_idle(self.options.display_width());
             }
             self.refresh()?;
             unsafe {
@@ -558,7 +560,8 @@ impl App {
                 }
                 _ => vec![],
             },
-            File(i) | Remove(i) => self.tray.get(i).cloned().into_iter().collect(),
+            File(i) => self.tray_menu.drag_items(&self.tray, i),
+            Remove(i) => self.tray.get(i).cloned().into_iter().collect(),
             _ => vec![],
         }
     }
@@ -792,7 +795,7 @@ impl App {
             } else if localsend::paired_phone(&self.options).is_none() {
                 "Connect the phone app before sending files.".into()
             } else {
-                "Accepted files go to Downloads / WinIsland.".into()
+                "Send to your phone or receive files on this PC.".into()
             },
         }
     }
@@ -976,6 +979,7 @@ impl App {
             self.tray.clear();
             self.expires = None;
         }
+        self.painter.sync_previews(self.window, &self.tray);
         let timer = self.timer_text();
         let mut current = self.audio.clone();
         if let Some(track) = current.track.as_mut()
@@ -1047,6 +1051,16 @@ impl App {
             self.edge_slide.hide();
             v = self.painter.scene.view.clone();
         }
+        let clock_tick = (self.visible && v.shows_status(self.motion.open)).then(|| {
+            let mut power = SYSTEM_POWER_STATUS::default();
+            let power = unsafe { GetSystemPowerStatus(&mut power) }
+                .ok()
+                .map(|_| power);
+            let (status, delay) =
+                idle::Status::read(unsafe { GetLocalTime() }, power, &self.options);
+            v.status = status;
+            now + delay
+        });
         let size = v.size(self.motion.open, &self.options);
         if self.motion.open && v.list_height() != self.painter.scene.view.list_height() {
             self.motion.resize_list();
@@ -1085,6 +1099,7 @@ impl App {
             .chain(self.pending.as_ref().map(|(_, t)| *t))
             .chain(self.expires)
             .chain(self.received_until)
+            .chain(clock_tick)
             .chain(media_tick)
             .min();
         unsafe {
@@ -1501,17 +1516,16 @@ impl App {
                     self.receive_state = Some(
                         if !self.options.features.tray || !self.options.wifi_transfer {
                             Status::Error("Wi-Fi transfer is off")
-                        } else if let Ok(path) = transfer::downloads() {
+                        } else if let Ok(path) = transfer::receive_folder(&self.options) {
                             let worker = self.share.get_or_insert_with(|| {
                                 localsend::LocalSendWorker::new(self.window)
                             });
-                            let rx = worker
-                                .receive(self.options.wifi_alias.clone(), path.join("WinIsland"));
+                            let rx = worker.receive(self.options.wifi_alias.clone(), path);
                             let status = rx.read();
                             self.receiver = Some(rx);
                             status
                         } else {
-                            Status::Error("Downloads unavailable")
+                            Status::Error("Save folder unavailable")
                         },
                     );
                 }
@@ -1796,9 +1810,13 @@ impl App {
                             self.options.device = id.clone();
                         }
                     }
-                    settings::FOLDER => {
+                    settings::FOLDER | settings::RECEIVE_FOLDER => {
                         if let Ok(p) = transfer::choose_folder(self.settings.hwnd) {
-                            self.options.folder = p;
+                            if id == settings::RECEIVE_FOLDER {
+                                self.options.receive_folder = p;
+                            } else {
+                                self.options.folder = p;
+                            }
                         }
                     }
                     _ => {}
@@ -1970,6 +1988,12 @@ impl App {
             }
             shell::CHECK_SCREEN => self.visibility(false)?,
             shell::OVERLAY_MOVED => self.redraw()?,
+            draw::PREVIEWS_READY => {
+                self.painter.sync_previews(self.window, &self.tray);
+                if self.visible && self.motion.open {
+                    self.paint()?;
+                }
+            }
             settings::OPEN_MESSAGE => self.open_settings()?,
             localsend::pairing::OPEN => self.open_pairing(),
             WM_TIMER if msg.wParam.0 == localsend::pairing::POLL => {

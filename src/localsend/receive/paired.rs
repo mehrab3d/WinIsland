@@ -70,13 +70,28 @@ fn tls(id: &ClientIdentity, phone: &str) -> Result<Arc<ServerConfig>, rustls::Er
 #[derive(Default)]
 struct State {
     stopped: bool,
+    folder: PathBuf,
     session: Option<Arc<Session>>,
 }
 
 impl State {
-    fn current(&mut self, hwnd: usize, folder: &Path) -> Arc<Session> {
+    fn set_folder(&mut self, folder: PathBuf) {
+        if self.folder == folder {
+            return;
+        }
+        self.folder = folder;
+        // Retire an idle connection under the same lock as prepare(). A
+        // batch that has started keeps its original directory until done.
+        if let Some(session) = &self.session {
+            let mut s = session.lock();
+            if matches!(s.status, Status::Ready(_)) {
+                s.status = Status::Stopped;
+            }
+        }
+    }
+    fn current(&mut self, hwnd: usize) -> Arc<Session> {
         if self.session.as_ref().is_none_or(|s| !s.active()) {
-            let mut s = Session::new(hwnd, folder.to_owned());
+            let mut s = Session::new(hwnd, self.folder.clone());
             s.paired = true;
             s.lock().status = Status::Ready(String::new());
             self.session = Some(Arc::new(s));
@@ -90,7 +105,6 @@ struct Config {
     hwnd: usize,
     phone: String,
     alias: String,
-    folder: PathBuf,
 }
 
 pub struct Inbox {
@@ -103,19 +117,27 @@ impl Inbox {
         let config = paired_phone(o)
             .filter(|_| o.features.tray && o.wifi_transfer && o.wifi_auto)
             .and_then(|peer| {
-                Some(Config {
-                    hwnd: hwnd.0 as usize,
-                    phone: peer.fingerprint.clone(),
-                    alias: o.wifi_alias.clone(),
-                    folder: crate::transfer::downloads().ok()?.join("WinIsland"),
-                })
+                Some((
+                    Config {
+                        hwnd: hwnd.0 as usize,
+                        phone: peer.fingerprint.clone(),
+                        alias: o.wifi_alias.clone(),
+                    },
+                    crate::transfer::receive_folder(o).ok()?,
+                ))
             });
-        if slot.as_ref().map(|s| &s.config) == config.as_ref() {
+        if slot.as_ref().map(|s| &s.config) == config.as_ref().map(|(c, _)| c) {
+            if let (Some(inbox), Some((_, folder))) = (slot.as_ref(), config) {
+                inbox.state.lock().unwrap().set_folder(folder);
+            }
             return false;
         }
         *slot = None;
-        if let Some(config) = config {
-            let state = Arc::new(Mutex::new(State::default()));
+        if let Some((config, folder)) = config {
+            let state = Arc::new(Mutex::new(State {
+                folder,
+                ..Default::default()
+            }));
             *slot = Some(Self {
                 config: config.clone(),
                 state: state.clone(),
@@ -244,7 +266,7 @@ impl Config {
                     return Ok(());
                 }
                 let server = http::Server {
-                    session: guard.current(self.hwnd, &self.folder),
+                    session: guard.current(self.hwnd),
                     tls: tls.clone(),
                     info: info.clone(),
                     discovery: None,
@@ -270,7 +292,10 @@ mod tests {
         phone: &str,
         requests: usize,
     ) -> State {
-        let mut state = State::default();
+        let mut state = State {
+            folder: folder.to_owned(),
+            ..Default::default()
+        };
         let tls = tls(id, phone).unwrap();
         listener.set_nonblocking(true).unwrap();
         for _ in 0..requests {
@@ -283,7 +308,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             };
             http::Server {
-                session: state.current(0, folder),
+                session: state.current(0),
                 tls: tls.clone(),
                 info: vec![],
                 discovery: None,
@@ -351,6 +376,22 @@ mod tests {
     }
 
     #[test]
+    fn folder_change_applies_from_the_next_batch() {
+        let mut state = State::default();
+        state.set_folder("first".into());
+        let idle = state.current(0);
+        state.set_folder("second".into());
+        assert!(!idle.active());
+        let active = state.current(0);
+        active.prepare(IP,br#"{"info":{"alias":"Test"},"files":{"1":{"id":"1","fileName":"notes.txt","size":4,"fileType":"text/plain"}}}"#).unwrap();
+        state.set_folder("third".into());
+        assert!(Arc::ptr_eq(&active, &state.current(0)));
+        assert_eq!(active.folder, Path::new("second"));
+        active.end(Status::Stopped);
+        assert_eq!(state.current(0).folder, Path::new("third"));
+    }
+
+    #[test]
     fn disconnect_revokes_outstanding_uploads() {
         let folder = std::env::temp_dir().join(format!("wi-stopped-{}", secret().unwrap()));
         let inbox = Inbox {
@@ -358,11 +399,13 @@ mod tests {
                 hwnd: 0,
                 phone: String::new(),
                 alias: String::new(),
-                folder: folder.clone(),
             },
-            state: Arc::default(),
+            state: Arc::new(Mutex::new(State {
+                folder: folder.clone(),
+                ..Default::default()
+            })),
         };
-        let session = inbox.state.lock().unwrap().current(0, &folder);
+        let session = inbox.state.lock().unwrap().current(0);
         let body = session.prepare(IP,br#"{"info":{"alias":"Test"},"files":{"1":{"id":"1","fileName":"notes.txt","size":4,"fileType":"text/plain"}}}"#).unwrap();
         let grant: PrepareUploadResponse = serde_json::from_slice(&body).unwrap();
         let q = format!(

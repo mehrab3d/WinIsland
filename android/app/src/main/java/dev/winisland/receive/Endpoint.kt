@@ -201,6 +201,7 @@ internal class Endpoint(
         if (::tls.isInitialized) runCatching { tls.close() }
         workers.shutdownNow()
         clients.forEach { runCatching { it.close() } }
+        if (::service.isInitialized) service.close()
         if (lock.isHeld) lock.release()
     }
 }

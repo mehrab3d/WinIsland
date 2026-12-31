@@ -106,31 +106,62 @@ internal data class Request(val route: String, val params: Map<String, String>, 
     }
 }
 
+// Capture the destination once per offer. Every upload in the same batch
+// must land together, even if the user picks a new folder in the meantime.
+internal class Destination(val available: Long, val release: () -> Unit,
+                           val save: (Item, InputStream, () -> Boolean) -> Unit)
+
 internal class Protocol(
     private val info: String,
     private val confirm: (String, String) -> Boolean,
-    private val available: () -> Long,
-    private val save: (Item, InputStream, () -> Boolean) -> Unit,
+    private val destination: () -> Destination,
     private val now: () -> Long = { System.nanoTime() / 1_000_000 }
 ) {
-    private class Batch(val peer: String, val files: MutableMap<String, Item>, var touched: Long) {
+    private class Batch(val peer: String, val files: MutableMap<String, Item>, var touched: Long,
+                        val target: Destination) {
         val id = UUID.randomUUID().toString()
         var busy = false
         @Volatile var cancelled = false
     }
     private var batch: Batch? = null
+    private var closed = false
+
+    // Called under the protocol lock. In-flight writes keep their grant
+    // through cleanup, even if the sender cancels or the link goes away.
+    private fun finish() {
+        val b = batch ?: return
+        b.cancelled = true
+        if (!b.busy) {
+            batch = null
+            b.target.release()
+        }
+    }
+
+    @Synchronized fun close() {
+        closed = true
+        finish()
+    }
 
     @Synchronized private fun prepare(peer: String, json: JSONObject): String {
+        checkRequest(!closed, 503, "Receiver stopped")
         val sender = json.getJSONObject("info")
         checkRequest(peer.equals(sender.getString("fingerprint"), true), 403, "PC identity mismatch")
         val files = parseFiles(json.getJSONObject("files"))
-        checkRequest(files.values.sumOf { it.size } + 8_388_608 <= available(), 507, "Phone storage is full")
         checkRequest(batch?.busy != true, 409, "Receiving another file")
-        checkRequest(confirm(peer, sender.optString("alias").take(48)), 403, "PC is not paired")
-        val next = Batch(peer, files.toMutableMap(), now())
-        batch = next
-        return JSONObject().put("sessionId", next.id)
-            .put("files", JSONObject(files.mapValues { it.value.token })).toString()
+        val target = destination()
+        try {
+            checkRequest(files.values.sumOf { it.size } + 8_388_608 <= target.available, 507, "Phone storage is full")
+            checkRequest(confirm(peer, sender.optString("alias").take(48)), 403, "PC is not paired")
+            val next = Batch(peer, files.toMutableMap(), now(), target)
+            val reply = JSONObject().put("sessionId", next.id)
+                .put("files", JSONObject(files.mapValues { it.value.token })).toString()
+            finish()
+            batch = next
+            return reply
+        } catch (e: Exception) {
+            target.release()
+            throw e
+        }
     }
 
     private fun upload(peer: String, request: Request, body: InputStream): String {
@@ -141,7 +172,10 @@ internal class Protocol(
             b = batch ?: throw Rejected(404, "No pending transfer")
             checkRequest(peer == b.peer && request.params["sessionId"] == b.id, 403)
             checkRequest(!b.busy, 409, "Phone is busy")
-            checkRequest(now() - b.touched <= 120000, 408, "Transfer expired")
+            if (now() - b.touched > 120000) {
+                finish()
+                throw Rejected(408, "Transfer expired")
+            }
             item = b.files[id] ?: throw Rejected(404, "No pending file")
             checkRequest(item.token == request.params["token"], 403)
             checkRequest(item.size == request.length, 400, "File size changed")
@@ -149,7 +183,7 @@ internal class Protocol(
             b.files.remove(id)
         }
         try {
-            save(item, body) { b.cancelled }
+            b.target.save(item, body) { b.cancelled }
         } catch (e: Exception) {
             b.cancelled = true
             throw e
@@ -157,7 +191,7 @@ internal class Protocol(
             synchronized(this) {
                 b.busy = false
                 b.touched = now()
-                if (b.files.isEmpty() || b.cancelled) batch = null
+                if (b.files.isEmpty() || b.cancelled) finish()
             }
         }
         return "{}"
@@ -177,8 +211,7 @@ internal class Protocol(
             "cancel" -> synchronized(this) {
                 val b = batch ?: throw Rejected(404, "No pending transfer")
                 checkRequest(b.id == request.params["sessionId"] && b.peer == peer, 403)
-                b.cancelled = true
-                if (!b.busy) batch = null
+                finish()
                 "{}"
             }
             else -> throw Rejected(404, "Unknown endpoint")
