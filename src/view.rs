@@ -105,6 +105,7 @@ pub enum Alert {
     Volume(u8, bool),
     Brightness(u8),
     Caps(bool),
+    Microphone(bool),
     Charger(bool),
     Headphones(bool),
     Done,
@@ -131,6 +132,7 @@ impl Alert {
             Self::Volume(..) => f.indicators && o.volume,
             Self::Brightness(_) => f.indicators && o.brightness,
             Self::Caps(_) => f.indicators && o.caps,
+            Self::Microphone(_) => f.microphone,
             Self::Charger(_) => f.focus && o.charger,
             Self::Headphones(_) => f.focus && o.headphones,
             Self::Done => f.focus && o.countdown,
@@ -151,7 +153,9 @@ impl Alert {
     }
     pub fn duration(&self, o: &Options) -> u64 {
         match self {
-            Self::Volume(..) | Self::Brightness(_) | Self::Caps(_) => o.hud as u64,
+            Self::Volume(..) | Self::Brightness(_) | Self::Caps(_) | Self::Microphone(_) => {
+                o.hud as u64
+            }
             Self::Ready(_) | Self::ShareDone(..) => 6000,
             Self::Image(..) | Self::Text(..) => 4000,
             Self::PhoneNeeded | Self::ShareError(_) => 6000,
@@ -195,6 +199,12 @@ pub struct Line {
     pub progress: Option<f32>,
 }
 impl Line {
+    fn microphone(muted: bool) -> Self {
+        Self::new(
+            if muted { "Mic muted" } else { "Mic live" },
+            if muted { 0xff807b } else { 0xffb270 },
+        )
+    }
     pub fn buttons_right(&self, x: f32, width: f32) -> f32 {
         if matches!(self.row, Row::Minutes { .. }) {
             let total: f32 = self
@@ -480,6 +490,10 @@ impl View {
                     v.lines.push(line);
                     return v;
                 }
+                Alert::Microphone(muted) => {
+                    v.lines.push(Line::microphone(*muted));
+                    return v;
+                }
                 Alert::Caps(on) => {
                     v.lines.push(Line::new(
                         if *on {
@@ -579,7 +593,6 @@ impl View {
             return v;
         }
         let music = audio.track.as_ref();
-        let mic = audio.mute;
         if let Some(t) = music {
             v.equalizer = o.equalizer.then_some(t.playing);
             let mut l = Line::new(
@@ -602,7 +615,7 @@ impl View {
             if open && t.next {
                 l.add("›Ι", Next);
             }
-            let countdown = !open && !timer.is_empty() && mic.is_none();
+            let countdown = !open && !timer.is_empty();
             if countdown {
                 l.label = short(&l.label, 12);
             }
@@ -646,25 +659,14 @@ impl View {
             }
             v.lines.push(l);
         }
-        if let Some(muted) = mic {
-            let mut l = Line::new(
-                if muted { "Mic muted" } else { "Mic live" },
-                if muted { 0xff807b } else { 0xffb270 },
-            );
-            l.primary = Mute;
-            if open || v.lines.is_empty() {
-                if open {
-                    l.sub = audio
-                        .selected
-                        .map(|i| audio.inputs[i].1.clone())
-                        .unwrap_or_default();
-                }
-                l.add(if muted { "Unmute" } else { "Mute" }, Mute);
-                v.lines.push(l);
-            } else {
-                l.label = if muted { "Off" } else { "Mic" }.into();
-                v.bubble = Some(l);
-            }
+        if open && let Some(muted) = audio.mute {
+            let mut l = Line::microphone(muted);
+            l.sub = audio
+                .selected
+                .map(|i| audio.inputs[i].1.clone())
+                .unwrap_or_default();
+            l.add(if muted { "Unmute" } else { "Mute" }, Mute);
+            v.lines.push(l);
         }
         let share_active = share.is_some_and(|s| s.state.is_active());
         if !open
@@ -1051,7 +1053,7 @@ impl View {
         };
         same_image && self.bubble == other.bubble && self.same_body(other)
     }
-    pub fn same_body(&self, other: &Self) -> bool {
+    fn same_body(&self, other: &Self) -> bool {
         self.transient == other.transient
             && self.drop_target == other.drop_target
             && self.split_drop == other.split_drop
@@ -1229,18 +1231,6 @@ impl View {
                 _ => usize::MAX,
             });
         }
-        if let Some(l) = &self.bubble
-            && l.primary == Action::Mute
-        {
-            let b = layout.bubble;
-            areas.push(Region {
-                action: l.primary,
-                x: b.x.max(left + w),
-                y: b.y,
-                w: (b.x + b.w - (left + w)).clamp(0., b.w),
-                h: b.h,
-            });
-        }
         areas
     }
 }
@@ -1299,6 +1289,59 @@ mod tests {
         assert!(!can_keep(&o, &tray, &batch));
     }
     #[test]
+    fn active_mic_keeps_the_island_idle_and_expands_to_quick_actions() {
+        let options = Options::default();
+        for muted in [false, true] {
+            let audio = Snapshot {
+                mute: Some(muted),
+                ..Default::default()
+            };
+            let render = |open, alert| {
+                View::build(Content {
+                    audio: &audio,
+                    timer: "",
+                    paused: false,
+                    tray: &[],
+                    send_queue: &[],
+                    share: None,
+                    alert,
+                    drag: DropZone::None,
+                    open,
+                    focus: None,
+                    options: &options,
+                })
+            };
+            let compact = render(false, None);
+            assert!(compact.is_idle(false));
+            let alert = Alert::Microphone(muted);
+            let notice = render(false, Some(&alert));
+            assert_eq!(alert.duration(&options), u64::from(options.hud));
+            assert!(notice.transient);
+            assert_eq!(
+                notice.lines[0].label,
+                if muted { "Mic muted" } else { "Mic live" }
+            );
+            let layout =
+                crate::transition::Scene::default().layout(crate::idle::Motion::default().step(0.));
+            assert!(compact.regions(layout).is_empty());
+            assert!(notice.regions(layout).is_empty());
+            let actions: Vec<_> = controls(&render(true, None))
+                .iter()
+                .map(|r| r.action)
+                .collect();
+            assert_eq!(
+                actions,
+                [
+                    Action::Receive,
+                    Action::Timer,
+                    Action::Settings,
+                    Action::Mute
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn triple_activity_and_alert() {
         let o = Options::default();
         let a = Snapshot {
@@ -1325,8 +1368,8 @@ mod tests {
             })
         };
         let v = render(None, false);
-        assert_eq!(v.bubble.unwrap().primary, Action::Mute);
-        assert_eq!(v.lines[0].label, "Track");
+        assert!(v.bubble.is_none());
+        assert_eq!(v.lines[0].label, "Track   ·   12:00");
         assert!(render(Some(&Alert::Done), false).card.is_some());
         assert!(
             render(None, true)

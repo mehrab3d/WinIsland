@@ -9,10 +9,12 @@ use listeners::Listeners;
 use transfer::Item;
 use view::{Action, Alert, MinuteEdit, TimerPicker, View};
 use windows::Win32::System::{
-    Diagnostics::Debug::MessageBeep,
     Ole::{OleInitialize, OleUninitialize},
     Power::*,
-    SystemServices::GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS,
+    SystemServices::{
+        GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_XBUTTON1,
+        MK_XBUTTON2,
+    },
 };
 use winisland::Timers;
 const BRIGHT: u32 = WM_APP + 46;
@@ -32,6 +34,7 @@ mod localsend;
 mod metrics;
 mod settings;
 mod shell;
+mod timer_sound;
 mod transfer;
 mod updates;
 
@@ -242,6 +245,21 @@ impl App {
         let shape = self.motion.step(dt);
         self.painter.scene.step(dt, &self.motion);
         if self.eyes_active() && !self.painter.scene.exiting() && shape.alpha > 0. {
+            // Sample only while the eyes are being drawn, using the actual
+            // window position for all monitor scales and island alignments.
+            let mut cursor = POINT::default();
+            let mut bounds = RECT::default();
+            if unsafe {
+                GetCursorPos(&mut cursor).is_ok() && GetWindowRect(self.window, &mut bounds).is_ok()
+            } {
+                let scale = self.painter.scale;
+                self.eyes.pointer(
+                    ticks(),
+                    (cursor.x, cursor.y),
+                    (cursor.x - (bounds.left + bounds.right) / 2) as f32 / scale,
+                    (cursor.y - (bounds.top + bounds.bottom) / 2) as f32 / scale,
+                );
+            }
             self.eyes.step(dt);
             self.schedule_content();
         }
@@ -334,7 +352,7 @@ impl App {
         self.visibility(true)?;
         if self.visible && self.drag == transfer::DropZone::None {
             self.check_pointer();
-            if self.options.activation == 1 && self.alert.is_none() {
+            if self.options.activation == 1 && self.can_expand() {
                 self.expand(true)?;
             }
         }
@@ -510,9 +528,16 @@ impl App {
         Ok(())
     }
 
+    fn can_expand(&self) -> bool {
+        matches!(self.alert, None | Some(Alert::Microphone(_)))
+    }
+
     fn expand(&mut self, open: bool) -> Result<()> {
         if !self.visible || self.motion.open == open {
             return Ok(());
+        }
+        if open && matches!(self.alert, Some(Alert::Microphone(_))) {
+            self.dismiss();
         }
         self.motion.set_open(open);
         if !open {
@@ -635,11 +660,19 @@ impl App {
         match msg.message {
             WM_MOUSEMOVE => {
                 self.edge_slide.resume();
+                let buttons = MK_LBUTTON | MK_MBUTTON | MK_RBUTTON | MK_XBUTTON1 | MK_XBUTTON2;
+                if self.eyes_active()
+                    && !self.painter.scene.exiting()
+                    && msg.wParam.0 & buttons.0 as usize == 0
+                {
+                    self.eyes.stroke(ticks(), screen_x, !self.motion.hover);
+                    self.schedule_content();
+                }
                 if !self.motion.hover && !self.motion.gesture.active() {
                     self.arm_leave();
                     self.set_hover(true);
                     if self.options.activation == 1
-                        && self.alert.is_none()
+                        && self.can_expand()
                         && self.drag == transfer::DropZone::None
                     {
                         self.expand(true)?;
@@ -677,17 +710,14 @@ impl App {
                 let scene = &self.painter.scene;
                 let layout = self.painter.layout(self.shape);
                 if (hit == Action::AcceptFiles && (scene.alpha() < 0.95 || scene.exiting()))
-                    || (scene.exiting() && !scene.shared_body())
+                    || (scene.exiting() && !matches!(self.alert, Some(Alert::Microphone(_))))
                     || (scene.view.card.is_some() && layout.card_reveal() < 0.35)
-                    || (hit == Action::Mute
-                        && scene.view.bubble.is_some()
-                        && layout.bubble_reveal() < 0.35)
                 {
                     return Ok(());
                 }
                 if self.options.activation == 2
                     && self.keyboard.is_none()
-                    && self.alert.is_none()
+                    && self.can_expand()
                     && !self.motion.open
                 {
                     return Ok(());
@@ -734,11 +764,11 @@ impl App {
                         self.flash_until = Some(ticks() + 150);
                         self.act(action)?;
                     }
-                } else if self.alert.is_some() {
+                } else if self.can_expand() {
+                    self.expand(next)?;
+                } else {
                     self.dismiss();
                     self.redraw()?;
-                } else {
-                    self.expand(next)?;
                 }
                 self.check_pointer();
                 self.redraw()?;
@@ -878,6 +908,11 @@ impl App {
         if !a.valid(&self.options) || self.receiving() {
             return;
         }
+        let mic = matches!(a, Alert::Microphone(_));
+        // The expanded row already shows the state. Don't interrupt another alert.
+        if mic && (self.motion.open || !self.can_expand() || self.pending.is_some()) {
+            return;
+        }
         if self.drag != transfer::DropZone::None
             || self.pressed.is_some()
             || self.keyboard.is_some()
@@ -887,7 +922,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|old| !a.can_replace_hovered(old)))
         {
-            if !matches!(a, Alert::Text(..) | Alert::Image(..)) {
+            if !mic && !matches!(a, Alert::Text(..) | Alert::Image(..)) {
                 let deadline = ticks() + a.duration(&self.options);
                 self.pending = Some((a, deadline));
             }
@@ -895,7 +930,11 @@ impl App {
         }
         self.pending = None;
         self.motion.set_open(false);
-        self.timers.alert.show(a.duration(&self.options), ticks());
+        let now = ticks();
+        if mic {
+            self.timers.alert.set_interaction(false, false, now);
+        }
+        self.timers.alert.show(a.duration(&self.options), now);
         let level = a.is_level();
         self.alert = Some(a);
         if level && self.options.replace_hud {
@@ -939,9 +978,10 @@ impl App {
         ) {
             self.received_until = None;
         }
+        let holdable = !matches!(self.alert, Some(Alert::Microphone(_)));
         self.timers.alert.set_interaction(
-            self.visible && (self.motion.hover || self.pressed.is_some()),
-            self.keyboard.is_some(),
+            holdable && self.visible && (self.motion.hover || self.pressed.is_some()),
+            holdable && self.keyboard.is_some(),
             now,
         );
         let update = self.timers.advance(now);
@@ -950,9 +990,7 @@ impl App {
         }
         if update.focus_finished {
             if self.options.tone {
-                unsafe {
-                    let _ = MessageBeep(MB_OK);
-                }
+                timer_sound::play();
             }
             self.notify(Alert::Done);
         }
@@ -1131,11 +1169,12 @@ impl App {
     // Share a timer with the equalizer. The transition loop takes over
     // while the shell is moving, and hidden windows have no animation timer.
     fn schedule_content(&mut self) {
-        if !self.eyes_active() {
-            self.eyes.interrupt_blink();
+        let eyes_active = self.eyes_active();
+        if !eyes_active {
+            self.eyes.interrupt();
         }
-        let interval = if self.eyes_active() {
-            self.eyes.interval_ms()
+        let interval = if eyes_active {
+            self.eyes.interval_ms(ticks())
         } else if self.visible && self.painter.scene.equalizer_active(&self.motion) {
             32
         } else {
@@ -1262,6 +1301,12 @@ impl App {
                 self.notify(Alert::Headphones(
                     value.headphones.len() > self.audio.headphones.len(),
                 ));
+            }
+            if let Some(muted) = value.mute_change_from(&self.audio) {
+                self.notify(Alert::Microphone(muted));
+            } else if matches!(self.alert, Some(Alert::Microphone(muted)) if value.mute != Some(muted))
+            {
+                self.dismiss();
             }
         }
         if value.track != self.audio.track {
@@ -1726,7 +1771,6 @@ impl App {
                 if !self.receiving()
                     && self.tray.is_empty()
                     && self.audio.track.is_none()
-                    && self.audio.mute.is_none()
                     && self.timer_text().is_empty()
                 {
                     self.motion.set_open(false);
@@ -2156,7 +2200,7 @@ impl App {
                         let _ = SetForegroundWindow(self.window);
                         let _ = SetFocus(Some(self.window));
                     }
-                    if self.alert.is_none() {
+                    if self.can_expand() {
                         self.expand(true)?;
                     }
                     self.redraw()?;

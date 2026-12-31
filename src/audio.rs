@@ -45,6 +45,18 @@ pub struct Snapshot {
     pub media_available: bool,
     pub headphones: Vec<String>,
 }
+impl Snapshot {
+    /// Starting capture or switching inputs establishes a new baseline.
+    pub fn mute_change_from(&self, previous: &Self) -> Option<bool> {
+        let muted = self.mute?;
+        if previous.mute? == muted {
+            return None;
+        }
+        let input = &self.inputs.get(self.selected?)?.0;
+        let old_input = &previous.inputs.get(previous.selected?)?.0;
+        (input == old_input).then_some(muted)
+    }
+}
 #[derive(Debug, Clone, PartialEq)]
 struct Config {
     media: bool,
@@ -574,6 +586,30 @@ impl Drop for Player {
             let _ = s.RemoveTimelinePropertiesChanged(self.timeline);
         }
     }
+}
+
+#[test]
+fn only_mute_changes_on_the_same_active_input_notify() {
+    let active = Snapshot {
+        inputs: vec![("a".into(), "Mic".into())],
+        selected: Some(0),
+        mute: Some(false),
+        ..Default::default()
+    };
+    let mut muted = active.clone();
+    muted.mute = Some(true);
+    let idle = Snapshot {
+        mute: None,
+        ..active.clone()
+    };
+    assert_eq!(active.mute_change_from(&idle), None);
+    assert_eq!(muted.mute_change_from(&idle), None);
+    assert_eq!(idle.mute_change_from(&muted), None);
+    assert_eq!(active.mute_change_from(&active), None);
+    assert_eq!(muted.mute_change_from(&active), Some(true));
+    assert_eq!(active.mute_change_from(&muted), Some(false));
+    muted.inputs[0].0 = "b".into();
+    assert_eq!(muted.mute_change_from(&active), None);
 }
 
 #[test]

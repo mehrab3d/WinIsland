@@ -2,7 +2,7 @@
 //! layer and one current destination, with no queue or captured screenshots.
 use crate::{
     idle::{Motion, Shape},
-    view::{Action, Indicator, View},
+    view::{Indicator, View},
 };
 use winisland::Spring;
 
@@ -63,7 +63,6 @@ struct Swap {
     ink: Ink,
     elapsed: f32,
     shared_card: bool,
-    shared_body: bool,
     shared_bubble: bool,
 }
 impl Default for Swap {
@@ -74,7 +73,6 @@ impl Default for Swap {
             ink: Ink::REST,
             elapsed: ENTER,
             shared_card: false,
-            shared_body: false,
             shared_bubble: false,
         }
     }
@@ -94,7 +92,6 @@ impl Swap {
         let old = self.outgoing.as_ref().unwrap_or(&previous);
         let shared_card = old.card.is_some() && next.card.is_some();
         let shared_bubble = old.bubble.is_some() && old.bubble == next.bubble;
-        let shared_body = old.bubble != next.bubble && old.level.is_none() && old.same_body(next);
         if reduced {
             self.start(Ink { alpha: 0., dy: 0. }, None);
         } else if self.outgoing.is_some() {
@@ -111,7 +108,6 @@ impl Swap {
             self.start(self.ink, Some(previous));
         }
         self.shared_card = shared_card;
-        self.shared_body = shared_body;
         self.shared_bubble = shared_bubble;
     }
     fn step(&mut self, dt: f32, reduced: bool, wait_for_idle: bool) -> bool {
@@ -316,12 +312,8 @@ impl Scene {
         // Limit rebound so a detached panel never rejoins a second time.
         let close = c.max(1.88 * k.sqrt());
         let damping = c.max(1.5 * k.sqrt());
-        let gap = self
-            .view
-            .bubble
-            .as_ref()
-            .map_or(-22., |l| if l.primary == Action::Mute { 10. } else { 8. });
         let side = self.view.bubble.is_some();
+        let gap = if side { 8. } else { -22. };
         let drag = if side { damping } else { close };
         advance(
             &mut self.side,
@@ -368,9 +360,6 @@ impl Scene {
     }
     pub fn alpha(&self) -> f32 {
         self.swap.ink.alpha
-    }
-    pub fn shared_body(&self) -> bool {
-        self.swap.shared_body
     }
     pub fn shared_card(&self) -> bool {
         self.swap.shared_card
@@ -431,11 +420,7 @@ impl Scene {
             height,
             bubble,
             card,
-            dy: if self.swap.shared_body {
-                0.
-            } else {
-                self.swap.ink.dy
-            },
+            dy: self.swap.ink.dy,
             bridge: self.animating
                 && !self.reduced
                 && ((bubble.alpha > 0. && bubble.x - left - w < 6.)
@@ -841,7 +826,7 @@ mod tests {
                 tray: &[],
                 send_queue: &[],
                 share: None,
-                alert: None,
+                alert: Some(&Microphone(false)),
                 drag,
                 open: false,
                 focus: None,
@@ -874,7 +859,7 @@ mod tests {
         }
     }
     #[test]
-    fn mic_bubble_joins_without_fading_music() {
+    fn ongoing_capture_leaves_music_unchanged() {
         let mut m = Motion::default();
         let mut scene = Scene::default();
         let song = |mute| {
@@ -902,18 +887,12 @@ mod tests {
         let s = m.step(0.);
         scene.update(song(None), &m, false);
         scene.update(song(Some(false)), &m, true);
-        let mut bridge_seen = false;
         for _ in 0..60 {
             scene.step(1. / 60., &m);
-            assert!(scene.shared_body());
-            let layout = scene.layout(s);
-            bridge_seen |= layout.bridge;
-            let region = scene.view.regions(layout).pop().unwrap();
-            assert!(region.x >= layout.left + s.width);
-            assert!(region.w <= layout.bubble.w);
+            assert_eq!(scene.alpha(), 1.);
+            assert!(scene.displayed().bubble.is_none());
+            assert!(!scene.layout(s).bridge);
+            assert!(scene.view.regions(scene.layout(s)).is_empty());
         }
-        settle(&mut scene, &m);
-        assert!(bridge_seen);
-        assert!(!scene.layout(s).bridge);
     }
 }

@@ -1,4 +1,4 @@
-//! Neutral idle motion from Desk Companion's Phone-Controlled renderer.
+//! Idle motion and petting from Desk Companion's Phone-Controlled renderer.
 //! Keep the original 280 x 240 coordinate system until the final draw.
 use serde::{Deserialize, Serialize};
 use windows::{
@@ -6,6 +6,9 @@ use windows::{
     core::Result,
 };
 use windows_numerics::Vector2;
+
+mod petting;
+use petting::Petting;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -17,6 +20,7 @@ pub enum EyeStyle {
 
 pub const DEFAULT_EYE_COLOR: u32 = 0x80e8c0;
 const BLINK_END: f32 = 264.;
+const FOLLOW_MS: u64 = 5000;
 
 pub struct Eyes {
     pub style: EyeStyle,
@@ -31,6 +35,9 @@ pub struct Eyes {
     start: Vector2,
     target: Vector2,
     gaze: Vector2,
+    cursor: Option<(i32, i32)>,
+    follow_until: Option<u64>,
+    pet: Petting,
 }
 
 fn point(x: f32, y: f32) -> Vector2 {
@@ -57,6 +64,9 @@ impl Eyes {
             start: Vector2::default(),
             target: Vector2::default(),
             gaze: Vector2::default(),
+            cursor: None,
+            follow_until: None,
+            pet: Petting::default(),
         }
     }
     #[cfg(test)]
@@ -69,6 +79,35 @@ impl Eyes {
     fn random(&mut self) -> f32 {
         self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (self.seed >> 8) as f32 / 16777216.
+    }
+    // Compare screen coordinates, so the island's own hover spring doesn't
+    // count as movement. The first sample only establishes a baseline.
+    pub fn pointer(&mut self, now: u64, screen: (i32, i32), dx: f32, dy: f32) {
+        if self.cursor.replace(screen).is_some_and(|old| old != screen) {
+            self.follow_until = Some(now + FOLLOW_MS);
+            self.progress = 1.;
+            // Preserve direction even far from the face. The soft center lets
+            // the eyes cross the midpoint without snapping to the other side.
+            self.target = point(
+                26. * dx / dx.hypot(dy * 0.55).hypot(72.),
+                13. * dy / dy.hypot(dx * 0.5).hypot(34.),
+            );
+        } else if self.follow_until.is_some_and(|end| now >= end) {
+            self.follow_until = None;
+            self.start = self.gaze;
+            self.target = Vector2::default();
+            self.duration = 320.;
+            self.progress = 0.;
+        }
+    }
+    pub fn stroke(&mut self, now: u64, x: f32, entering: bool) {
+        if self.pet.stroke(now, x, entering) {
+            self.interrupt_blink();
+        }
+    }
+    pub fn interrupt(&mut self) {
+        self.interrupt_blink();
+        self.pet = Petting::default();
     }
     fn glance(&mut self) {
         let (x, y) = if self.random() < 0.18 {
@@ -107,7 +146,7 @@ impl Eyes {
             -0.075 * (1. - ease((t - 204.) / (BLINK_END - 204.)))
         }
     }
-    pub fn interrupt_blink(&mut self) {
+    fn interrupt_blink(&mut self) {
         if self.blink_ms >= 0. {
             self.blink_ms = -2300.;
         }
@@ -115,14 +154,24 @@ impl Eyes {
     pub fn step(&mut self, seconds: f64) {
         let dt = seconds.clamp(0., 0.1) * 1000.;
         self.elapsed += dt;
+        self.pet.advance(dt as f32);
+        if self.follow_until.is_some() {
+            let ease = 1. - (-dt as f32 / 65.).exp();
+            self.gaze = self.gaze + (self.target - self.gaze) * ease;
+        }
         // Blink between glances so the lids close around a stationary gaze.
-        if self.progress >= 1. {
+        if self.progress >= 1. && !self.pet.active() {
             self.blink_ms += dt as f32;
             if self.blink_ms >= BLINK_END {
                 self.blink_ms = -(2500. + self.random() * 2700.);
             } else if self.blink_ms >= 0. {
                 return;
             }
+        }
+        if self.follow_until.is_some() || self.pet.active() {
+            return;
+        }
+        if self.progress >= 1. {
             self.wait -= dt as f32;
             if self.wait <= 0. {
                 self.glance();
@@ -145,12 +194,21 @@ impl Eyes {
     }
     // Subpixel breathing needs few frames. Wake at the next glance or blink, then
     // render the short eye movement at the faster cadence.
-    pub fn interval_ms(&self) -> u32 {
-        if self.progress < 1. || self.blink_ms >= 0. {
-            16
-        } else {
-            (self.wait.min(-self.blink_ms).ceil() as u32).clamp(16, 80)
+    pub fn interval_ms(&self, now: u64) -> u32 {
+        if self.pet.active() || self.progress < 1. || self.blink_ms >= 0. {
+            return 16;
         }
+        let next = if let Some(end) = self.follow_until {
+            let remaining = end.saturating_sub(now);
+            let delta = self.target - self.gaze;
+            if remaining > FOLLOW_MS - 150 || delta.x.hypot(delta.y) > 0.08 {
+                return 16;
+            }
+            remaining as f32
+        } else {
+            self.wait
+        };
+        (next.min(-self.blink_ms).ceil() as u32).clamp(16, 80)
     }
     fn pose(&self, side: f32) -> (Vector2, Vector2) {
         let t = self.progress;
@@ -173,7 +231,8 @@ impl Eyes {
             ),
             EyeStyle::Eilik => (42., 22.),
         };
-        (point(side * spacing + x.clamp(-limit, limit), y), scale)
+        let offset = self.pet.offset(point(x.clamp(-limit, limit), y));
+        (point(side * spacing + offset.x, offset.y), scale)
     }
     pub fn draw(
         &self,
@@ -184,6 +243,7 @@ impl Eyes {
     ) -> Result<()> {
         // Keep the firmware's Gaussian highlight in the chosen hue.
         let blink = self.blink();
+        let pet = self.pet.amount();
         let stretch = 1. + blink * 0.14;
         let height = 1. - blink * 0.885;
         let stops: [D2D1_GRADIENT_STOP; 9] = std::array::from_fn(|i| {
@@ -209,16 +269,17 @@ impl Eyes {
                 let (offset, size) = self.pose(side);
                 let x = center.x + offset.x * scale;
                 let y = center.y + (offset.y + 3. * blink) * scale;
-                let (rx, ry) = match self.style {
-                    EyeStyle::Vector => (27. * size.x, 29. * size.y),
-                    EyeStyle::Eilik => (25.27 * size.x + 3.5, 29.78 * size.y + 3.5),
+                let (rx, ry, pet_width, pet_height) = match self.style {
+                    EyeStyle::Vector => (27. * size.x, 29. * size.y, 27.5, 12.),
+                    EyeStyle::Eilik => (25.27 * size.x + 3.5, 29.78 * size.y + 3.5, 33., 22.),
                 };
-                let (rx, ry) = (rx * scale * stretch, ry * scale * height);
+                let rx = (rx + (pet_width - rx) * pet) * scale * stretch;
+                let ry = (ry + (pet_height - ry) * pet) * scale * height;
                 let brush = target.CreateRadialGradientBrush(
                     &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
                         center: point(
-                            x + self.gaze.x * 0.30 * scale,
-                            y + (self.gaze.y * 0.25 - 3.) * scale * height,
+                            x + self.gaze.x * (1. - pet) * 0.30 * scale,
+                            y + (self.gaze.y * (1. - pet) * 0.25 - 3.) * scale * height,
                         ),
                         radiusX: rx * 0.68 * 3.,
                         radiusY: ry * 0.65 * 3.,
@@ -227,7 +288,9 @@ impl Eyes {
                     None,
                     &colors,
                 )?;
-                if self.style == EyeStyle::Vector {
+                if self.style == EyeStyle::Vector && pet > 0. {
+                    petting::squint(target, &brush, point(x, y), point(rx, ry), side, pet)?;
+                } else if self.style == EyeStyle::Vector {
                     target.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
@@ -251,9 +314,13 @@ impl Eyes {
                         let phase = self.elapsed * 0.0013
                             + i as f64 * 0.6
                             + if side > 0. { 0.4 } else { 0. };
-                        let v = -angle.sin() + phase.sin() as f32 * 0.0095;
+                        let neutral = -angle.sin() + phase.sin() as f32 * 0.0095;
+                        // Desk Bot's happy arch, thickened for the compact face.
+                        let happy = [0.23, -0.48, -0.78, -0.48, 0.23, 0.22, -0.09, 0.22][i];
+                        let v = neutral + (happy - neutral) * pet;
                         point(
-                            x + (-side * angle.cos() * rx + v * shear * 33. * size.x * scale)
+                            x + (-side * angle.cos() * rx
+                                + v * shear * (1. - pet) * 33. * size.x * scale)
                                 / 0.90237,
                             y + v * ry / 0.90237,
                         )
@@ -275,6 +342,14 @@ impl Eyes {
                     sink.Close()?;
                     target.FillGeometry(&path, &brush, None);
                 }
+                if pet > 0. {
+                    petting::blush(
+                        target,
+                        point(x + side * 19. * scale, y + 20. * scale),
+                        scale,
+                        opacity * pet,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -285,6 +360,67 @@ impl Eyes {
 mod tests {
     use super::*;
     #[test]
+    fn moving_cursor_interrupts_a_glance_then_restores_idle_after_five_seconds() {
+        let mut eyes = Eyes::default();
+        eyes.pointer(0, (5, 1), -40., -12.);
+        assert!(eyes.follow_until.is_none());
+        eyes.glance();
+        eyes.pointer(100, (-100, 500), -500., 400.);
+        for _ in 0..25 {
+            eyes.step(0.016);
+        }
+        assert!(eyes.gaze.x < -20. && eyes.gaze.y > 9.);
+        assert_eq!(eyes.interval_ms(500), 80);
+        eyes.pointer(4500, (1200, 5), 400., -15.);
+        for _ in 0..25 {
+            eyes.step(0.016);
+        }
+        assert!(eyes.gaze.x > 22. && eyes.gaze.y < 0.);
+        // Moving or resizing the island mustn't extend the hold.
+        eyes.pointer(9499, (1200, 5), 385., -16.);
+        assert_eq!(eyes.follow_until, Some(9500));
+        assert_eq!(eyes.interval_ms(9499), 16);
+        eyes.pointer(9500, (1200, 5), 385., -16.);
+        assert!(eyes.follow_until.is_none());
+        for _ in 0..21 {
+            eyes.step(0.016);
+        }
+        assert_eq!(eyes.gaze, Vector2::default());
+        for _ in 0..150 {
+            eyes.step(0.016);
+        }
+        assert_ne!(eyes.target, Vector2::default());
+    }
+    #[test]
+    fn petting_needs_repeated_passes_and_does_not_loop() {
+        let mut eyes = Eyes::default();
+        for n in 0..100 {
+            eyes.stroke(n * 4, (n % 6) as f32, n == 0);
+        }
+        assert!(!eyes.pet.active());
+        for n in 0..3 {
+            eyes.stroke(1500 + n * 1000, 12., true);
+        }
+        assert!(!eyes.pet.active());
+        eyes.stroke(3700, 13., true);
+        eyes.stroke(3900, 14., true);
+        assert!(eyes.pet.active());
+        for n in 1..=200 {
+            eyes.stroke(3900 + 16 * n, 14., true);
+            eyes.step(0.016);
+            if n == 80 {
+                assert_eq!(eyes.pet.amount(), 1.);
+            }
+        }
+        assert!(!eyes.pet.active());
+        for (n, x) in [0., 44., 60., 30., 58.].into_iter().enumerate() {
+            eyes.stroke(8000 + n as u64 * 100, x, n == 0);
+            assert_eq!(eyes.pet.active(), n == 4);
+        }
+        eyes.interrupt();
+        assert!(!eyes.pet.active());
+    }
+    #[test]
     fn blinks_squish_rebound_and_resume_at_the_idle_cadence() {
         let mut eyes = Eyes::default();
         let mut count = 0;
@@ -292,12 +428,12 @@ mod tests {
         let mut rebound = false;
         let mut last = 0.;
         for _ in 0..900 {
-            let ms = eyes.interval_ms();
+            let ms = eyes.interval_ms(eyes.elapsed as u64);
             eyes.step(f64::from(ms) / 1000.);
             let b = eyes.blink();
             assert!((-0.076..=1.).contains(&b));
             if b != 0. {
-                assert_eq!(eyes.interval_ms(), 16);
+                assert_eq!(eyes.interval_ms(eyes.elapsed as u64), 16);
                 assert_eq!(eyes.progress, 1.);
             }
             if b == 1. && !closed {

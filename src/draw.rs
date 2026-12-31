@@ -1042,11 +1042,6 @@ impl Painter {
                 }
             }
         } else if let Some(l) = v.lines.first() {
-            let (a, dy) = if scene.shared_body() {
-                (s.alpha, 0.)
-            } else {
-                (a, dy)
-            };
             self.line(l, rect(left, dy, left + w, h + dy), a, false)?;
         } else if a > 0. && v.is_idle(s.open) {
             if v.shows_status(s.open) {
@@ -1490,6 +1485,48 @@ mod tests {
     }
 
     #[test]
+    fn petting_renders_only_the_squint_and_blush_inside_the_idle_face() -> Result<()> {
+        let shape = Shape {
+            width: 96.,
+            ..idle::Motion::default().step(0.)
+        };
+        for dpi in [96, 120, 144, 192] {
+            let p = Painter::new(dpi)?;
+            for style in [EyeStyle::Vector, EyeStyle::Eilik] {
+                let mut eyes = Eyes::new(style);
+                for (i, x) in [0., 40., 0., 40.].into_iter().enumerate() {
+                    eyes.stroke(i as u64 * 100, x, i == 0);
+                }
+                for _ in 0..100 {
+                    eyes.step(0.016);
+                }
+                p.paint(shape, &eyes)?;
+                capture(&p, &format!("pet-{style:?}-{dpi}"));
+                let data = pixels(&p);
+                let mut blush = 0;
+                let mut lid = 0;
+                let stride = p.surface.bounds.right as usize;
+                for (i, pixel) in data.iter().enumerate() {
+                    let x = (i % stride) as f32 / p.scale - 58.;
+                    let y = (i / stride) as f32 / p.scale;
+                    let red = (pixel >> 16) & 255;
+                    let green = (pixel >> 8) & 255;
+                    if red > green + 20 {
+                        blush += 1;
+                    } else if green > 80 {
+                        assert!((1.0..29.).contains(&x.abs()) && (9.0..23.).contains(&y));
+                        if (x - 15.).abs() <= 2. {
+                            lid += 1;
+                        }
+                    }
+                }
+                assert!(blush > 3 && lid >= 12);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn idle_motion_changes_visible_pixels() -> Result<()> {
         for dpi in [96, 120, 144, 192] {
             let p = Painter::new(dpi)?;
@@ -1596,8 +1633,9 @@ mod tests {
             assert!(!p.scene.animating);
             p.scene.update(fixture(None, true, Some(false)), &m, false);
             let l = p.layout(s);
-            assert_eq!(l.bubble.x - l.left - s.width, 10.);
-            assert_eq!(p.scene.view.regions(l).last().unwrap().x, l.bubble.x);
+            assert_eq!(l.bubble.alpha, 0.);
+            assert_eq!(p.scene.view.regions(l).len(), 1);
+            assert_eq!(p.scene.view.regions(l)[0].action, Action::Toggle);
         }
         Ok(())
     }

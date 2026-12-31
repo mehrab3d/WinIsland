@@ -18,6 +18,8 @@ Setup prefers your existing Companion settings and PC identity. If you used the 
 
 Under **Settings → Appearance → Idle display**, choose **Eyes**, **Clock & battery** or **Both**. Both centers the eyes between the clock on the left and the battery on the right. The island reserves enough width for the selected layout and hides the battery when Windows has no reading.
 
+The eyes follow your cursor and return to their idle animation after five seconds without movement. With **Click or pull** selected, sweep the pointer back and forth across the eyes three times or move onto the island three times in quick succession. The eyes squint and bob as the cheeks turn pink. Reduced motion turns off these animations.
+
 ## Drag a download or shared file
 
 On Windows, drag the filename on a completed download or transfer into File Explorer or another app to copy it. Dragging a group copies all the files together. The originals stay where they were saved.
