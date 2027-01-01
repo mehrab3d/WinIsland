@@ -114,7 +114,7 @@ internal class Destination(val available: Long, val release: () -> Unit,
 internal class Protocol(
     private val info: String,
     private val confirm: (String, String) -> Boolean,
-    private val destination: () -> Destination,
+    private val destination: (Long) -> Destination,
     private val now: () -> Long = { System.nanoTime() / 1_000_000 }
 ) {
     private class Batch(val peer: String, val files: MutableMap<String, Item>, var touched: Long,
@@ -148,9 +148,10 @@ internal class Protocol(
         checkRequest(peer.equals(sender.getString("fingerprint"), true), 403, "PC identity mismatch")
         val files = parseFiles(json.getJSONObject("files"))
         checkRequest(batch?.busy != true, 409, "Receiving another file")
-        val target = destination()
+        val required = files.values.sumOf { it.size } + 8_388_608
+        val target = destination(required)
         try {
-            checkRequest(files.values.sumOf { it.size } + 8_388_608 <= target.available, 507, "Phone storage is full")
+            checkRequest(required <= target.available, 507, "Phone storage is full")
             checkRequest(confirm(peer, sender.optString("alias").take(48)), 403, "PC is not paired")
             val next = Batch(peer, files.toMutableMap(), now(), target)
             val reply = JSONObject().put("sessionId", next.id)

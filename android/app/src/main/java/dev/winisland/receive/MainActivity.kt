@@ -144,6 +144,7 @@ class MainActivity : ComponentActivity() {
         else tell("To try again, tap Check for updates.")
     }
     private lateinit var checkButton: Button
+    private lateinit var updateBanner: Button
     private fun updateLabel() {
         checkButton.text = when {
             checking -> "Checking for updates…"
@@ -151,9 +152,44 @@ class MainActivity : ComponentActivity() {
             else -> "Check for updates"
         }
         checkButton.isEnabled = !checking
+        val tag = settings.getString("available", null)
+        updateBanner.visibility = if (automatic && tag != null) View.VISIBLE else View.GONE
+        updateBanner.text = checkButton.text
+        updateBanner.isEnabled = !checking
     }
 
-    private fun checkUpdates() {
+    private var foreground = false
+    private var shownUpdate: String? = null
+    private var updateDialog: AlertDialog? = null
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted && automatic) Updates.schedule(this)
+        offerUpdate()
+    }
+
+    private fun offerUpdate() {
+        val tag = settings.getString("available", null)
+        if (shouldPromptForUpdate(tag, automatic, shownUpdate, foreground,
+                checking || pendingRelease != null || updateDialog != null) && tag != null) {
+            showUpdate(tag)
+        }
+    }
+
+    private fun showUpdate(tag: String, release: Release? = null) {
+        if (!foreground || isFinishing || isDestroyed || updateDialog != null) return
+        shownUpdate = tag
+        val size = release?.let { " (" + Formatter.formatShortFileSize(this, it.size) + ")" }.orEmpty()
+        updateDialog = AlertDialog.Builder(this).setTitle("Update WinIsland?")
+            .setMessage("Version $tag is available$size. Your PC will stay paired. Android will ask you to confirm installation.")
+            .setNegativeButton("Later", null)
+            .setPositiveButton("Update") { _, _ ->
+                // Revalidate the cached tag before downloading. Never approve a different release.
+                if (release == null) checkUpdates(tag) else install(release)
+            }
+            .setOnDismissListener { if (updateDialog === it) updateDialog = null }
+            .show()
+    }
+
+    private fun checkUpdates(approvedTag: String? = null) {
         if (checking) return
         checking = true
         updateLabel()
@@ -169,11 +205,8 @@ class MainActivity : ComponentActivity() {
                 tell("WinIsland v" + installed.versionName + " is up to date.")
                 return@manual
             }
-            val size = Formatter.formatShortFileSize(this, release.size)
-            AlertDialog.Builder(this).setTitle("WinIsland " + release.tag + " is available")
-                .setMessage("Download the verified update from GitHub ($size)? Your PC will stay paired. Android will ask you to confirm installation.")
-                .setNegativeButton("Later", null)
-                .setPositiveButton("Download") { _, _ -> install(release) }.show()
+            if (foreground && release.tag == approvedTag) install(release)
+            else showUpdate(release.tag, release)
         }
     }
 
@@ -212,12 +245,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == REVIEW) checkUpdates()
+        if (intent.action == REVIEW && updateDialog == null) checkUpdates()
     }
 
     private lateinit var page: LinearLayout
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _,key ->
-        if (key == "available") updateLabel()
+        if (key == "available" || key == "autoUpdates") {
+            updateLabel()
+            offerUpdate()
+        }
         if (key in setOf("pin","alias","time","pc",FOLDER_KEY,"folderError")) refresh()
     }
     // Rebuilding the page removes the touched View. Keep it alive through
@@ -272,18 +308,36 @@ class MainActivity : ComponentActivity() {
         scroll.addView(outer)
         setContentView(scroll)
         render()
-        Updates.schedule(this)
         if (intent.action == REVIEW && savedInstanceState == null) checkUpdates()
     }
 
     override fun onStart() {
         super.onStart()
+        if (!checking) Updates.schedule(this)
         if (enabled && !receiver.state.active) setReceiving(true)
         receiver.observe(refresh)
         settings.registerOnSharedPreferenceChangeListener(listener)
         if (pin.isNotEmpty()) render() else updateLabel()
     }
+    override fun onResume() {
+        super.onResume()
+        foreground = true
+        if (automatic && Build.VERSION.SDK_INT >= 33 && !settings.getBoolean("askedForNotifications", false) &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            settings.edit().putBoolean("askedForNotifications", true).apply()
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            offerUpdate()
+        }
+    }
+
+    override fun onPause() {
+        foreground = false
+        super.onPause()
+    }
+
     override fun onStop() {
+        shownUpdate = null
         touching = false
         refreshPending = false
         receiver.remove(refresh)
@@ -331,6 +385,7 @@ class MainActivity : ComponentActivity() {
     private fun render() {
         page.removeAllViews()
         page.label("WinIsland",20,white,bold = true)
+        updateBanner = page.button("Review update", primary = true) { checkUpdates() }
         if (pin.isEmpty()) setup() else home()
         with(page) {
             label("WINISLAND  ·  v" + installed.versionName, 12, mint, 28, bold = true)
@@ -346,10 +401,10 @@ class MainActivity : ComponentActivity() {
                     Updates.schedule(this@MainActivity)
                     if (value && Build.VERSION.SDK_INT >= 33 &&
                         checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-                        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 18)
+                        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }, 4, 50)
-            label("Checks GitHub for new versions. You decide when to download and install.", 14, subtle, 3)
+            label("Get a notification and an update prompt when you open the app. You choose when to install.", 14, subtle, 3)
         }
     }
 

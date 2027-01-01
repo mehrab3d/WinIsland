@@ -24,6 +24,7 @@ use windows::{
 pub const CHANGED: u32 = WM_APP + 41;
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct Track {
+    pub source: String,
     pub title: String,
     pub artist: String,
     pub playing: bool,
@@ -536,6 +537,10 @@ impl Player {
             .and_then(|t| t.Position().ok())
             .map_or(0, |t| t.duration / 10_000_000);
         Some(Track {
+            source: s
+                .SourceAppUserModelId()
+                .unwrap_or_default()
+                .to_string_lossy(),
             title: data
                 .Title()
                 .ok()?

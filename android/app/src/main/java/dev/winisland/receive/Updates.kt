@@ -26,6 +26,18 @@ internal const val REVIEW = "dev.winisland.receive.REVIEW_UPDATE"
 internal val Context.installed get() = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
 internal val Context.automatic get() = settings.getBoolean("autoUpdates", true)
 
+// Foreground checks catch new releases between daily jobs. A failed request
+// may retry sooner, without making a new request for every share or resume.
+internal fun updateDue(enabled: Boolean, now: Long, checked: Long, attempted: Long): Boolean {
+    val current = checked > 0 && now - checked in 0 until 6 * 3_600_000L
+    val retryDelay = attempted > 0 && now - attempted in 0 until 15 * 60_000L
+    return enabled && !current && !retryDelay
+}
+
+internal fun shouldPromptForUpdate(tag: String?, automatic: Boolean, shown: String?,
+                                   foreground: Boolean, busy: Boolean): Boolean =
+    automatic && foreground && !busy && !tag.isNullOrBlank() && tag != shown
+
 internal object Updates {
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -91,28 +103,33 @@ internal object Updates {
 
     fun background(app: Context, finished: (Boolean) -> Unit = {}): Future<*> = worker.submit {
         val result = runCatching {
-            val elapsed = System.currentTimeMillis() - app.settings.getLong("checked", 0)
-            if (app.automatic && elapsed !in 0 until DAY - 3_600_000L) {
-                val release = checkLatest(app)
-                if (release != null && app.automatic && !Thread.currentThread().isInterrupted)
-                    notifyUpdate(app, release)
+            val now = System.currentTimeMillis()
+            if (updateDue(app.automatic, now, app.settings.getLong("checked", 0),
+                    app.settings.getLong("updateAttempt", 0))) {
+                app.settings.edit().putLong("updateAttempt", now).apply()
+                checkLatest(app)
+            }
+            // A previous check may have finished before notification permission was granted.
+            if (app.automatic && !Thread.currentThread().isInterrupted) {
+                app.settings.getString("available", null)?.let { notifyUpdate(app, it) }
             }
         }
         main.post { finished(result.isFailure) }
     }
 
     @SuppressLint("MissingPermission")
-    private fun notifyUpdate(app: Context, release: Release) {
+    private fun notifyUpdate(app: Context, tag: String) {
         val notices = app.getSystemService(NotificationManager::class.java)
-        if (!notices.areNotificationsEnabled() || app.settings.getString("notified", null) == release.tag) return
+        if (!notices.areNotificationsEnabled() || app.settings.getString("notified", null) == tag) return
         notices.createNotificationChannel(NotificationChannel(CHANNEL, "App updates", NotificationManager.IMPORTANCE_DEFAULT))
+        if (notices.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) return
         val review = PendingIntent.getActivity(app, NOTICE, Intent(app, MainActivity::class.java)
             .setAction(REVIEW), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         notices.notify(NOTICE, Notification.Builder(app, CHANNEL).setSmallIcon(R.drawable.ic_receive)
-            .setContentTitle("WinIsland ${release.tag} is available")
-            .setContentText("Tap to review and download the update from GitHub.")
+            .setContentTitle("WinIsland update available")
+            .setContentText("Version $tag is ready. Tap to update WinIsland.")
             .setContentIntent(review).setAutoCancel(true).build())
-        app.settings.edit().putString("notified", release.tag).apply()
+        app.settings.edit().putString("notified", tag).apply()
     }
 
     @Suppress("DEPRECATION")
@@ -156,7 +173,7 @@ internal object Updates {
     }
 
     fun replaced(context: Context) {
-        context.settings.edit().remove("available").remove("checked").remove("notified").apply()
+        context.settings.edit().remove("available").remove("checked").remove("updateAttempt").remove("notified").apply()
         context.getSystemService(NotificationManager::class.java).cancel(NOTICE)
         File(context.cacheDir, "updates").listFiles()?.forEach { it.delete() }
         schedule(context)

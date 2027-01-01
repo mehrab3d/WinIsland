@@ -17,6 +17,12 @@ use winisland::SpringPreset;
 
 pub const IDLE_WIDTHS: [u16; 10] = [96, 112, 128, 144, 160, 184, 208, 232, 256, 280];
 pub const DEFAULT_IDLE_WIDTH: u16 = 208;
+pub const TOP_RADII: [u8; 7] = [0, 4, 6, 8, 10, 12, 14];
+pub const DEFAULT_TOP_RADIUS: u8 = 10;
+
+fn default_top_radius(value: &u8) -> bool {
+    *value == DEFAULT_TOP_RADIUS
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,10 +50,15 @@ pub struct Features {
     pub music: bool,
     pub indicators: bool,
     pub tray: bool,
+    #[serde(skip_serializing_if = "is_enabled")]
+    pub quick_folders: bool,
     pub clipboard: bool,
     pub microphone: bool,
     pub downloads: bool,
     pub focus: bool,
+}
+fn is_enabled(value: &bool) -> bool {
+    *value
 }
 impl Default for Features {
     fn default() -> Self {
@@ -55,6 +66,7 @@ impl Default for Features {
             music: true,
             indicators: true,
             tray: true,
+            quick_folders: true,
             clipboard: false,
             microphone: true,
             downloads: true,
@@ -93,6 +105,8 @@ pub struct Options {
     pub reduced: Reduced,
     pub preset: SpringPreset,
     pub features: Features,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pinned_folders: Vec<PathBuf>,
     pub floating: bool,
     pub edge_only: bool,
     pub activation: u8,
@@ -105,6 +119,8 @@ pub struct Options {
     pub bolt: bool,
     pub width: u16,
     pub radius: u8,
+    #[serde(skip_serializing_if = "default_top_radius")]
+    pub top_radius: u8,
     pub custom: bool,
     pub stiffness: u16,
     pub damping: u8,
@@ -161,6 +177,7 @@ impl Default for Options {
             reduced: Reduced::System,
             preset: SpringPreset::Default,
             features: Features::default(),
+            pinned_folders: Vec::new(),
             floating: false,
             edge_only: false,
             activation: 0,
@@ -173,6 +190,7 @@ impl Default for Options {
             bolt: true,
             width: 328,
             radius: 18,
+            top_radius: DEFAULT_TOP_RADIUS,
             custom: false,
             stiffness: 330,
             damping: 19,
@@ -196,7 +214,7 @@ impl Default for Options {
             names: true,
             folder: PathBuf::new(),
             receive_folder: PathBuf::new(),
-            open_file: false,
+            open_file: true,
             countdown: true,
             dial: true,
             tone: true,
@@ -238,6 +256,20 @@ impl Options {
             }
             .foreground()
         }
+    }
+    pub fn pin_folder(&mut self, path: PathBuf) -> Option<usize> {
+        if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
+            return None;
+        }
+        if let Some(index) = self
+            .pinned_folders
+            .iter()
+            .position(|p| p == &path || p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+        {
+            return Some(index);
+        }
+        self.pinned_folders.push(path);
+        Some(self.pinned_folders.len() - 1)
     }
     fn path() -> Option<PathBuf> {
         Some(PathBuf::from(std::env::var_os("APPDATA")?).join("WinIsland-Companion/settings.json"))
@@ -287,10 +319,17 @@ impl Options {
         } else if !matches!(version, 3 | 4) {
             return None;
         }
+        // Removable drives may be offline. Validate the path without touching disk.
+        for path in std::mem::take(&mut o.pinned_folders) {
+            o.pin_folder(path);
+        }
         o.version = 4;
         o.accent.validate();
         if o.eye_color > 0xffffff {
             o.eye_color = DEFAULT_EYE_COLOR;
+        }
+        if !TOP_RADII.contains(&o.top_radius) {
+            o.top_radius = DEFAULT_TOP_RADIUS;
         }
         if !IDLE_WIDTHS.contains(&o.idle_width) {
             o.idle_width = DEFAULT_IDLE_WIDTH;
@@ -464,6 +503,8 @@ mod tests {
         o.check_updates = false;
         assert_eq!(o.width, 380);
         assert_eq!(o.idle_width, 208);
+        assert_eq!(o.top_radius, 10);
+        o.top_radius = 0;
         assert!(o.match_accent);
         assert_eq!(o.eye_tint(), o.accent.foreground());
         o.match_accent = false;
@@ -478,9 +519,24 @@ mod tests {
         assert_eq!((repaired.width, repaired.idle_width), (380, 208));
     }
     #[test]
+    fn folders_migrate_and_survive_disabling() {
+        let mut o = Options::decode(br#"{"version":4,"features":{"music":false}}"#).unwrap();
+        assert!(o.features.quick_folders && o.pinned_folders.is_empty());
+        assert_eq!(o.pin_folder(r"E:\Work".into()), Some(0));
+        assert_eq!(o.pin_folder(r"e:\work".into()), Some(0));
+        assert_eq!(o.pin_folder(r"F:\".into()), Some(1));
+        o.features.quick_folders = false;
+        let mut saved = o.clone();
+        saved.pinned_folders.push("relative".into());
+        assert_eq!(
+            Options::decode(&serde_json::to_vec(&saved).unwrap()),
+            Some(o)
+        );
+    }
+    #[test]
     fn defaults_and_migration() {
         let o = Options::default();
-        assert!(!o.features.clipboard && !o.open_file);
+        assert!(!o.features.clipboard && o.open_file);
         let v = Options::decode(
             br#"{"version":1,"preset":"smooth","reduced":"false","features":{"clipboard":true}}"#,
         )

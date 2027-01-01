@@ -136,7 +136,9 @@ mod checks {
         let (data, mut files) = super::super::tests::test_payload(4 * 1024 * 1024 + 313);
         let other = ClientIdentity::generate().unwrap();
         let send = |sender: &ClientIdentity, payloads: &[UploadPayload]| {
-            run_upload_core(
+            let start = Instant::now();
+            let mut prepared = None;
+            let result = run_upload_core(
                 &peer,
                 payloads,
                 "WinIsland QA",
@@ -146,8 +148,21 @@ mod checks {
                 &AtomicBool::new(false),
                 true,
                 || {},
-                |_, _, _, _, _| {},
-            )
+                |_, _, _, _, _| {
+                    prepared.get_or_insert_with(|| start.elapsed());
+                },
+            );
+            if result.is_ok()
+                && let Some(prepare) = prepared
+            {
+                let upload = start.elapsed() - prepare;
+                println!(
+                    "prepare_ms={} upload_ms={}",
+                    prepare.as_millis(),
+                    upload.as_millis()
+                );
+            }
+            result
         };
         assert!(send(&other, &files).is_err());
         println!(

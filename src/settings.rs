@@ -8,7 +8,7 @@ use crate::accent::{Accent, PRESETS};
 use crate::{
     audio::Snapshot,
     idle::Position,
-    prefs::{DEFAULT_IDLE_WIDTH, IdleDisplay, Options, Reduced, login},
+    prefs::{DEFAULT_IDLE_WIDTH, IdleDisplay, Options, Reduced, TOP_RADII, login},
 };
 use std::cell::{Cell, RefCell};
 use windows::{
@@ -115,6 +115,8 @@ pub const FORGET_PHONE: usize = 567;
 const IDLE_DISPLAY: usize = 568;
 pub const RECEIVE_FOLDER: usize = 569;
 const DEFAULT_RECEIVE_FOLDER: usize = 585;
+const QUICK_FOLDERS: usize = 586;
+const TOP_RADIUS: usize = 587;
 const DISPLAYS: [IdleDisplay; 3] = [
     IdleDisplay::Eyes,
     IdleDisplay::ClockBattery,
@@ -314,6 +316,17 @@ fn rows(page: usize, o: &Options, m: &Model) -> Vec<Row> {
                 ),
                 !o.match_accent,
             ),
+            {
+                let mut row = Row::action(
+                    TOP_RADIUS,
+                    "Top edge radius",
+                    "",
+                    &format!("{} px", o.top_radius),
+                    true,
+                );
+                row.choices = TOP_RADII.iter().map(|n| format!("{n} px")).collect();
+                row
+            },
             Row::choice(
                 RADIUS,
                 "Corner radius",
@@ -419,6 +432,13 @@ fn rows(page: usize, o: &Options, m: &Model) -> Vec<Row> {
                 "File tray",
                 "Hold items you drop on the island.",
                 o.features.tray,
+                true,
+            ),
+            Row::toggle(
+                QUICK_FOLDERS,
+                "Quick Folders",
+                "Pin folders with + and right-click a shortcut to unpin it.",
+                o.features.quick_folders,
                 true,
             ),
             Row::toggle(
@@ -553,7 +573,7 @@ fn rows(page: usize, o: &Options, m: &Model) -> Vec<Row> {
             Row::toggle(
                 FEATURES_TRAY,
                 "File tray",
-                "Drag the folded row for all files. Expand to drag one.",
+                "Drag a tile for one file or the tray title for all files.",
                 o.features.tray,
                 true,
             ),
@@ -876,6 +896,7 @@ pub fn change(page: usize, id: usize, index: usize, o: &mut Options) {
                 o.match_accent = d.match_accent;
                 o.idle_width = d.idle_width;
                 o.radius = d.radius;
+                o.top_radius = d.top_radius;
                 o.width = d.width;
             }
             2 => {
@@ -885,15 +906,7 @@ pub fn change(page: usize, id: usize, index: usize, o: &mut Options) {
                 o.damping = d.damping;
                 o.reduced = d.reduced;
             }
-            3 => {
-                o.features.music = d.features.music;
-                o.features.indicators = d.features.indicators;
-                o.features.tray = d.features.tray;
-                o.features.clipboard = d.features.clipboard;
-                o.features.microphone = d.features.microphone;
-                o.features.downloads = d.features.downloads;
-                o.features.focus = d.features.focus;
-            }
+            3 => o.features = d.features,
             4 => {
                 o.equalizer = d.equalizer;
                 o.wheel = d.wheel;
@@ -988,6 +1001,11 @@ pub fn change(page: usize, id: usize, index: usize, o: &mut Options) {
                 o.idle_display = mode;
             }
         }
+        TOP_RADIUS => {
+            if let Some(&radius) = TOP_RADII.get(index) {
+                o.top_radius = radius;
+            }
+        }
         RADIUS => {
             if let Some(v) = [10, 14, 18, 20, 22].get(index) {
                 o.radius = *v;
@@ -1033,6 +1051,7 @@ pub fn change(page: usize, id: usize, index: usize, o: &mut Options) {
         }
         FEATURES_MUSIC => o.features.music = !o.features.music,
         FEATURES_INDICATORS => o.features.indicators = !o.features.indicators,
+        QUICK_FOLDERS => o.features.quick_folders = !o.features.quick_folders,
         FEATURES_TRAY => o.features.tray = !o.features.tray,
         FEATURES_CLIPBOARD => o.features.clipboard = !o.features.clipboard,
         FEATURES_MICROPHONE => o.features.microphone = !o.features.microphone,
@@ -1186,7 +1205,7 @@ fn starts_group(page: usize, i: usize) -> bool {
         || matches!(
             (page, i),
             (0, 4 | 8)
-                | (1, 1..=5)
+                | (1, 1..=7)
                 | (2, 4)
                 | (4, 2)
                 | (5, 1)
@@ -1204,7 +1223,8 @@ fn placement(page: usize, list: &[Row], index: usize) -> Placement {
             0 => bound(X, 228, CONTENT, 48),
             1..=2 => bound(X + (index as i32 - 1) * (HALF + 14), 284, HALF, 92),
             3..=4 => bound(X + (index as i32 - 3) * (HALF + 14), 384, HALF, 42),
-            _ => bound(X, 454 + (index - 5) as i32 * 42, CONTENT, 42),
+            5..=6 => bound(X + (index as i32 - 5) * (HALF + 14), 454, HALF, 42),
+            _ => bound(X, 504 + (index - 7) as i32 * 42, CONTENT, 42),
         }
     } else {
         let mut y = 88;
@@ -1225,7 +1245,7 @@ fn placement(page: usize, list: &[Row], index: usize) -> Placement {
                 6 => 36,
                 0 if matches!(row.id, FLOATING | EDGE_ONLY | HIDE_ISLAND) => 53,
                 0 => 43,
-                3 => 68,
+                3 => 60,
                 10 => 52,
                 11 => 58,
                 _ => 72,
@@ -1841,6 +1861,21 @@ mod tests {
         assert_eq!(o, Options::default());
     }
     #[test]
+    fn top_edge_radius_is_independent_and_resets_with_appearance() {
+        let mut o = Options::default();
+        change(1, RADIUS, 1, &mut o);
+        for (i, &radius) in TOP_RADII.iter().enumerate() {
+            change(1, TOP_RADIUS, i, &mut o);
+            assert_eq!((o.top_radius, o.radius), (radius, 14));
+            let list = rows(1, &o, &Model::default());
+            let row = list.iter().find(|r| r.id == TOP_RADIUS).unwrap();
+            assert_eq!(row.value, row.choices[i]);
+            assert!(placement(1, &list, list.len() - 1).rect.bottom <= px(589));
+        }
+        change(1, RESET, 0, &mut o);
+        assert_eq!(o.top_radius, 10);
+    }
+    #[test]
     fn width_choices_are_independent_and_reset_with_appearance() {
         let mut o = Options::default();
         change(1, WIDTH, 3, &mut o);
@@ -1876,7 +1911,9 @@ mod tests {
     fn sections() {
         let mut o = Options::default();
         let m = Model::default();
-        assert_eq!(rows(3, &o, &m).len(), 7);
+        let features = rows(3, &o, &m);
+        assert_eq!(features.len(), 8);
+        assert!(placement(3, &features, features.len() - 1).rect.bottom <= px(589));
         change(0, EDGE_ONLY, 0, &mut o);
         assert!(o.edge_only);
         change(0, RESET, 0, &mut o);
@@ -1901,11 +1938,15 @@ mod tests {
         );
         change(6, RESET, 0, &mut o);
         assert!(o.wifi_transfer && o.wifi_favorite_enabled);
+        o.pin_folder(r"C:\Work".into());
+        change(3, QUICK_FOLDERS, 0, &mut o);
+        assert!(!o.features.quick_folders && o.pinned_folders.len() == 1);
         change(3, FEATURES_CLIPBOARD, 0, &mut o);
         assert!(o.features.clipboard);
         change(1, EILIK, 0, &mut o);
         change(3, RESET, 0, &mut o);
         assert!(!o.features.clipboard && o.eye_style == EyeStyle::Eilik);
+        assert!(o.features.quick_folders && o.pinned_folders.len() == 1);
         change(1, VECTOR, 0, &mut o);
         assert_eq!(o.eye_style, EyeStyle::Vector);
         change(1, EILIK, 0, &mut o);

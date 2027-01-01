@@ -2,6 +2,7 @@
 
 mod accent;
 mod listeners;
+mod player_window;
 mod prefs;
 mod transition;
 mod view;
@@ -158,7 +159,10 @@ impl Press {
     fn dragging(&self, x: f32, y: f32) -> bool {
         matches!(
             self.target,
-            Some((_, Action::DragCard | Action::DragReceived | Action::File(_)))
+            Some((
+                _,
+                Action::DragCard | Action::DragReceived | Action::DragTray | Action::File(_)
+            ))
         ) && !self.items.is_empty()
             && (x - self.start.0).hypot(y - self.start.1) >= 6.
     }
@@ -194,9 +198,11 @@ struct App {
     inbox: Option<localsend::receive::paired::Inbox>,
     receive_state: Option<localsend::receive::Status>,
     timer_picker: TimerPicker,
+    folder_first: Option<usize>,
     timer_focus: bool,
     expires: Option<u64>,
     drag: transfer::DropZone,
+    drop_preview_until: Option<u64>,
     pressed: Option<Press>,
     flash_until: Option<u64>,
     received_until: Option<u64>,
@@ -572,21 +578,26 @@ impl App {
     fn action_items(&self, action: Action) -> Vec<Item> {
         use Action::*;
         match action {
-            DragCard | KeepDownload | Reveal | Open => match &self.alert {
+            DragCard | Reveal | Open => match &self.alert {
                 Some(Alert::Ready(p)) => vec![Item::File(p.clone())],
                 Some(Alert::Image(_, item)) => vec![item.clone()],
                 Some(Alert::ShareDone(_, _, items)) => items.clone(),
                 _ => vec![],
             },
-            DragReceived | KeepReceived | ShowReceived | StopReceiving => match &self.receive_state
-            {
-                Some(localsend::receive::Status::Done { paths, .. }) => {
-                    paths.iter().cloned().map(Item::File).collect()
+            OpenLink | CopyLink | DragReceived | OpenReceived | ShowReceived | StopReceiving => {
+                match &self.receive_state {
+                    Some(localsend::receive::Status::Link(link)) => {
+                        vec![Item::Text(link.url().into())]
+                    }
+                    Some(localsend::receive::Status::Done { paths, .. }) => {
+                        paths.iter().cloned().map(Item::File).collect()
+                    }
+                    _ => vec![],
                 }
-                _ => vec![],
-            },
-            File(i) => self.tray_menu.drag_items(&self.tray, i),
-            Remove(i) => self.tray.get(i).cloned().into_iter().collect(),
+            }
+            DragTray => view::TrayMenu::files(&self.tray),
+            StageTray => self.tray.clone(),
+            File(i) | Remove(i) => self.tray.get(i).cloned().into_iter().collect(),
             _ => vec![],
         }
     }
@@ -705,6 +716,12 @@ impl App {
                 } else if self.motion.gesture.update(screen_y) {
                     self.wake_motion();
                 }
+            }
+            WM_RBUTTONUP => {
+                if let Action::OpenFolder(index) = hit {
+                    return self.unpin_folder(index);
+                }
+                return self.popup();
             }
             WM_LBUTTONDOWN => {
                 let scene = &self.painter.scene;
@@ -974,7 +991,7 @@ impl App {
         let now = ticks();
         if !matches!(
             self.receive_state,
-            Some(localsend::receive::Status::Done { .. })
+            Some(localsend::receive::Status::Done { .. } | localsend::receive::Status::Link(_))
         ) {
             self.received_until = None;
         }
@@ -1017,6 +1034,13 @@ impl App {
             self.tray.clear();
             self.expires = None;
         }
+        if self.motion.open
+            || self.alert.is_some()
+            || self.drag != transfer::DropZone::None
+            || self.drop_preview_until.is_some_and(|until| until <= now)
+        {
+            self.drop_preview_until = None;
+        }
         self.painter.sync_previews(self.window, &self.tray);
         let timer = self.timer_text();
         let mut current = self.audio.clone();
@@ -1040,7 +1064,11 @@ impl App {
             send_queue: &self.send_queue,
             share: Some(&self.share_snap),
             alert: self.alert.as_ref(),
-            drag: self.drag,
+            drag: if self.drop_preview_until.is_some() {
+                transfer::DropZone::Tray
+            } else {
+                self.drag
+            },
             open: self.motion.open,
             focus: self.keyboard,
             options: &self.options,
@@ -1051,10 +1079,18 @@ impl App {
                 !timer.is_empty(),
                 &self.options,
                 self.receive_state.as_ref(),
-                &self.tray,
             );
         } else {
             self.close_picker();
+        }
+        if !self.motion.open || !v.quick_folders {
+            self.folder_first = None;
+        } else if !v.transient
+            && let Some(first) = &mut self.folder_first
+        {
+            let strip = view::FolderStrip::new(&self.options, *first);
+            *first = strip.first;
+            v.folders = Some(strip);
         }
         let area = self.painter.area;
         self.shell.watch_original(v.floating && self.visible);
@@ -1065,13 +1101,7 @@ impl App {
         } else {
             0
         };
-        let available =
-            (area.bottom - area.top - self.painter.top_inset) as f32 / self.painter.scale;
-        v.fit_tray(
-            &self.tray,
-            &mut self.tray_menu,
-            available.min(transition::MAX_HEIGHT),
-        );
+        v.fit_tray(&mut self.tray_menu);
         if let Some(index) = &mut self.keyboard {
             let layout = self.painter.layout(idle::Shape {
                 open: self.motion.open,
@@ -1100,8 +1130,8 @@ impl App {
             now + delay
         });
         let size = v.size(self.motion.open, &self.options);
-        if self.motion.open && v.list_height() != self.painter.scene.view.list_height() {
-            self.motion.resize_list();
+        if self.motion.open && v.has_tray() != self.painter.scene.view.has_tray() {
+            self.motion.resize_tray();
         }
         let target = if self.motion.open {
             &mut self.motion.expanded
@@ -1136,6 +1166,7 @@ impl App {
             .chain(self.timers.alert.deadline_ms())
             .chain(self.pending.as_ref().map(|(_, t)| *t))
             .chain(self.expires)
+            .chain(self.drop_preview_until)
             .chain(self.received_until)
             .chain(clock_tick)
             .chain(media_tick)
@@ -1342,10 +1373,14 @@ impl App {
         }
         let offer = matches!(state, Status::Offer { .. })
             || (direct
-                && matches!(state, Status::Saving { .. } | Status::Done { .. })
+                && matches!(
+                    state,
+                    Status::Saving { .. } | Status::Done { .. } | Status::Link(_)
+                )
                 && !matches!(self.receive_state, Some(Status::Saving { .. }))
                 && self.receive_state.as_ref() != Some(&state));
-        self.received_until = matches!(state, Status::Done { .. }).then(|| ticks() + 6000);
+        self.received_until =
+            matches!(state, Status::Done { .. } | Status::Link(_)).then(|| ticks() + 6000);
         self.receive_state = (!matches!(state, Status::Stopped)).then_some(state);
         if offer && self.drag == transfer::DropZone::None && !self.options.hidden {
             self.close_picker();
@@ -1464,23 +1499,41 @@ impl App {
             self.dismiss();
         }
     }
-    fn scroll(&mut self, delta: i32) -> Result<()> {
-        self.scroll += delta;
+    fn scroll(&mut self, delta: i32, pointer: POINT, horizontal: bool) -> Result<()> {
+        let v = &self.painter.scene.view;
+        let mut bounds = RECT::default();
+        let y = if unsafe { GetWindowRect(self.window, &mut bounds) }.is_ok() {
+            (pointer.y - bounds.top) as f32 / self.painter.scale
+        } else {
+            -1.
+        };
+        let layout = self.painter.layout(self.shape);
+        let folders = v.folders.is_some() && y >= layout.shell.height;
+        if !folders && v.has_tray() && y >= v.tray_y() + layout.dy && y < layout.shell.height {
+            if self.pressed.is_none()
+                && self
+                    .tray_menu
+                    .scroll(if horizontal { delta } else { -delta }, v)
+            {
+                self.redraw()?;
+            }
+            return Ok(());
+        }
+        if horizontal && !folders {
+            return Ok(());
+        }
+        self.scroll += if horizontal { -delta } else { delta };
         let steps = self.scroll / 120;
         self.scroll %= 120;
         if steps == 0 {
             return Ok(());
         }
+        if folders {
+            return self.act(Action::ScrollFolders(-steps));
+        }
         if matches!(self.timer_picker, TimerPicker::Custom { .. }) {
             self.timer_picker.edit(MinuteEdit::Step(steps));
             return self.redraw();
-        }
-        if self.tray_menu.expanded {
-            if self.pressed.is_none() && self.tray_menu.scroll(steps, &self.painter.scene.view.list)
-            {
-                self.redraw()?;
-            }
-            return Ok(());
         }
         if unsafe { GetKeyState(VK_MENU.0 as _) } < 0 && self.options.dial {
             let list = [5, 15, 25, 45];
@@ -1505,12 +1558,97 @@ impl App {
             self.start(self.options.minutes);
         }
     }
+    fn save_folders(&mut self) {
+        self.settings
+            .set_storage_status(self.options.save().is_ok());
+        if self.keyboard.is_some() {
+            self.keyboard = self
+                .regions()
+                .iter()
+                .position(|r| r.action == Action::Folders);
+        }
+    }
+    fn unpin_folder(&mut self, index: usize) -> Result<()> {
+        let Some(path) = self.options.pinned_folders.get(index) else {
+            return Ok(());
+        };
+        let prompt = format!(
+            "Unpin this shortcut from Quick Folders?\n\n{}\n\nThe folder and its files will stay where they are.",
+            path.display()
+        );
+        if unsafe {
+            MessageBoxW(
+                Some(self.window),
+                &HSTRING::from(prompt),
+                w!("Quick Folders"),
+                MB_YESNO | MB_DEFBUTTON2,
+            )
+        } == IDYES
+        {
+            self.options.pinned_folders.remove(index);
+            self.save_folders();
+        }
+        self.check_pointer();
+        self.redraw()
+    }
     fn act(&mut self, action: Action) -> Result<()> {
         use Action::*;
         match action {
             Settings => return self.open_settings(),
             Expand => return self.expand(true),
+            Folders => {
+                if self.folder_first.take().is_none() && self.options.features.quick_folders {
+                    self.close_picker();
+                    self.folder_first = Some(0);
+                }
+                if self.keyboard.is_some() {
+                    self.keyboard = self.regions().iter().position(|r| r.action == Folders);
+                }
+            }
+            ScrollFolders(change) => {
+                if let Some(strip) = &self.painter.scene.view.folders
+                    && self.pressed.is_none()
+                {
+                    self.folder_first = Some(
+                        strip
+                            .first
+                            .saturating_add_signed(change as isize)
+                            .min(strip.max_first),
+                    );
+                }
+            }
+            AddFolder => {
+                if let Ok(path) = transfer::choose_folder(self.window)
+                    && let Some(index) = self.options.pin_folder(path)
+                {
+                    self.folder_first = Some(index);
+                    self.save_folders();
+                }
+                self.check_pointer();
+            }
+            OpenFolder(index) => {
+                if let Some(path) = self.options.pinned_folders.get(index) {
+                    if transfer::open_folder(path) {
+                        self.leave_keyboard();
+                        return self.expand(false);
+                    }
+                    let message = format!(
+                        "This folder is unavailable.\n\n{}\n\nCheck the drive or right-click the shortcut to unpin it.",
+                        path.display()
+                    );
+                    unsafe {
+                        MessageBoxW(
+                            Some(self.window),
+                            &HSTRING::from(message),
+                            w!("Quick Folders"),
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    }
+                    self.check_pointer();
+                }
+            }
             Timer => {
+                self.folder_first = None;
                 if self.timer_picker == TimerPicker::Closed {
                     self.timer_picker = TimerPicker::Presets;
                 } else {
@@ -1553,6 +1691,7 @@ impl App {
                 }
             }
             Receive => {
+                self.folder_first = None;
                 self.close_picker();
                 if !self.receiving() {
                     use localsend::receive::Status;
@@ -1581,34 +1720,20 @@ impl App {
                     return self.receive_changed();
                 }
             }
-            KeepDownload | KeepReceived => {
-                let paths = match action {
-                    KeepDownload => match &self.alert {
-                        Some(Alert::Ready(p)) => std::slice::from_ref(p),
-                        _ => return Ok(()),
-                    },
-                    _ => match &self.receive_state {
-                        Some(localsend::receive::Status::Done { paths, .. }) => paths.as_ref(),
-                        _ => return Ok(()),
-                    },
-                };
-                if view::can_keep(&self.options, &self.tray, paths) {
-                    for p in paths.iter().rev() {
-                        if !self.tray.iter().any(|i| i.file_path() == Some(p.as_path())) {
-                            self.tray.insert(0, Item::File(p.clone()));
-                        }
+            OpenReceived => {
+                if let Some(localsend::receive::Status::Done { paths, .. }) = &self.receive_state
+                    && let [file] = paths.as_ref()
+                {
+                    transfer::open(file);
+                }
+            }
+            OpenLink | CopyLink => {
+                if let Some(localsend::receive::Status::Link(link)) = &self.receive_state {
+                    if action == OpenLink {
+                        transfer::open_link(link);
+                    } else if let Some(seq) = transfer::copy_link(link) {
+                        self.own_copy = seq;
                     }
-                    self.tray_menu.first = 0;
-                    self.tray_menu.expanded = true;
-                    self.expires = (self.options.expiry > 0)
-                        .then(|| ticks() + self.options.expiry as u64 * 1000);
-                    if action == KeepReceived {
-                        self.receive_state = None;
-                        self.received_until = None;
-                    } else {
-                        self.dismiss();
-                    }
-                    self.motion.set_open(true);
                 }
             }
             StopReceiving | ShowReceived => {
@@ -1641,6 +1766,14 @@ impl App {
             Pause => self.pause(),
             Cancel => self.timers.focus.cancel(),
             Mute => self.toggle_mic(),
+            OpenPlayer => {
+                if let Some(track) = &self.audio.track
+                    && player_window::activate(track)
+                {
+                    self.keyboard = None;
+                    self.motion.set_open(false);
+                }
+            }
             Toggle => self.audio_command(audio::Command::Toggle),
             Previous => self.audio_command(audio::Command::Previous),
             Next => self.audio_command(audio::Command::Next),
@@ -1667,11 +1800,26 @@ impl App {
                     self.expires = None;
                 }
             }
-            ToggleTray => {
-                if self.motion.open && self.tray.len() > 1 {
-                    self.tray_menu.toggle();
-                    if self.keyboard.is_some() {
-                        self.keyboard = self.regions().iter().position(|r| r.action == ToggleTray);
+            DragTray => {}
+            StageTray => {
+                if self.options.wifi_transfer
+                    && !self.share_snap.state.is_active()
+                    && !self.receiving()
+                {
+                    if localsend::paired_phone(&self.options).is_none() {
+                        self.notify(Alert::PhoneNeeded);
+                    } else {
+                        for item in &self.tray {
+                            if self.send_queue.len() < self.options.limit
+                                && !self.send_queue.contains(item)
+                                && self.send_queue.iter().map(Item::size).sum::<usize>()
+                                    + item.size()
+                                    <= 48 * 1024 * 1024
+                            {
+                                self.send_queue.push(item.clone());
+                            }
+                        }
+                        self.discover_phones();
                     }
                 }
             }
@@ -1916,6 +2064,12 @@ impl App {
             }
         }
         match key {
+            VK_ESCAPE if self.folder_first.is_some() => return self.act(Action::Folders),
+            VK_DELETE if self.pressed.is_none() && !self.painter.scene.exiting() => {
+                if let Some(Action::OpenFolder(i)) = areas.get(index).map(|r| r.action) {
+                    return self.unpin_folder(i);
+                }
+            }
             VK_ESCAPE if matches!(self.timer_picker, TimerPicker::Custom { .. }) => {
                 return self.act(Action::BackToPresets);
             }
@@ -1923,7 +2077,6 @@ impl App {
                 return self.act(Action::Timer);
             }
             VK_ESCAPE if self.receiving() => return self.act(Action::StopReceiving),
-            VK_ESCAPE if self.tray_menu.expanded => return self.act(Action::ToggleTray),
             VK_ESCAPE => {
                 self.leave_keyboard();
                 self.dismiss();
@@ -1937,17 +2090,17 @@ impl App {
             VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN | VK_TAB if self.pressed.is_none() => {
                 let back = matches!(key, VK_LEFT | VK_UP)
                     || (key == VK_TAB && unsafe { GetKeyState(VK_SHIFT.0 as _) } < 0);
-                if self.tray_menu.expanded {
-                    let list = &self.painter.scene.view.list;
-                    let first_row = areas
+                let v = &self.painter.scene.view;
+                if v.has_tray() {
+                    let first = areas
                         .iter()
-                        .position(|r| r.action == Action::File(list.menu.first));
-                    if !back && index + 1 == count && self.tray_menu.scroll(-1, list) {
-                        self.keyboard = Some(count - 2);
+                        .position(|r| matches!(r.action, Action::File(_)));
+                    let last = areas.iter().rposition(|r| r.action.is_tray());
+                    if !back && Some(index) == last && self.tray_menu.scroll(120, v) {
+                        self.keyboard = Some(index.saturating_sub(1));
                         return self.redraw();
                     }
-                    if back && Some(index) == first_row && self.tray_menu.scroll(1, list) {
-                        self.keyboard = first_row;
+                    if back && Some(index) == first && self.tray_menu.scroll(-120, v) {
                         return self.redraw();
                     }
                 }
@@ -2081,7 +2234,11 @@ impl App {
                 ));
                 self.redraw()?;
             }
-            WM_MOUSEWHEEL => self.scroll((msg.wParam.0 >> 16) as i16 as i32)?,
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => self.scroll(
+                (msg.wParam.0 >> 16) as i16 as i32,
+                msg.pt,
+                msg.message == WM_MOUSEHWHEEL,
+            )?,
             WM_CLIPBOARDUPDATE if self.options.features.clipboard => {
                 if transfer::sequence() != self.own_copy {
                     if matches!(self.alert, Some(Alert::Image(..) | Alert::Text(..))) {
@@ -2160,6 +2317,7 @@ impl App {
                             self.discover_phones();
                         }
                     } else {
+                        let before = self.tray.len();
                         for item in items {
                             if self.tray.len() < self.options.limit
                                 && !self.tray.contains(&item)
@@ -2168,6 +2326,9 @@ impl App {
                             {
                                 self.tray.insert(0, item);
                             }
+                        }
+                        if self.tray.len() > before && !self.motion.reduced {
+                            self.drop_preview_until = Some(ticks() + 260);
                         }
                         self.expires = (self.options.expiry > 0)
                             .then(|| ticks() + self.options.expiry as u64 * 1000);
@@ -2208,14 +2369,16 @@ impl App {
             }
             WM_HOTKEY if msg.wParam.0 == 2 && self.listeners.mic_key => self.toggle_mic(),
             WM_KEYDOWN => self.key(VIRTUAL_KEY(msg.wParam.0 as _))?,
-            LOST if self.keyboard.is_some() => {
+            LOST if self.keyboard.is_some() && unsafe { GetFocus() } != self.window => {
                 self.keyboard = None;
                 self.expand(false)?;
                 self.redraw()?;
             }
             REVEAL_ALERT if self.alert.is_some() && !self.options.hidden => self.reveal_edge()?,
             shell::REVEAL if !self.options.hidden => self.visibility(true)?,
-            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | CANCEL_PRESS => self.mouse(msg)?,
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | CANCEL_PRESS => {
+                self.mouse(msg)?
+            }
             CHECK_POINTER => self.check_pointer(),
             POPUP => self.popup()?,
             SELECT => self.command(msg.wParam.0 & 0xffff)?,
@@ -2472,9 +2635,11 @@ fn run() -> Result<Option<updates::Installer>> {
             inbox: None,
             receive_state: None,
             timer_picker: TimerPicker::Closed,
+            folder_first: None,
             timer_focus: false,
             expires: None,
             drag: transfer::DropZone::None,
+            drop_preview_until: None,
             pressed: None,
             flash_until: None,
             received_until: None,
@@ -2582,7 +2747,7 @@ mod tests {
             assert!(p.dragging(10., 26.));
             assert!(p.dragging(3., 20.));
         }
-        p.target = Some((1, super::Action::KeepReceived));
+        p.target = Some((1, super::Action::OpenReceived));
         assert!(!p.dragging(90., 24.));
     }
 

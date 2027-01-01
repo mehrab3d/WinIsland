@@ -24,6 +24,8 @@ pub enum DropZone {
     Send,
 }
 impl DropZone {
+    // Fraction of the complete OLE window, including both transparent shoulders.
+    pub const SEND_FRACTION: f32 = 0.25;
     pub fn from_wparam(w: usize) -> Self {
         match w {
             1 => Self::Tray,
@@ -339,8 +341,8 @@ impl Target_Impl {
             HWND(self.edge as _)
         };
         if unsafe { GetWindowRect(window, &mut rect) }.is_ok() {
-            let mid = (rect.left + rect.right) / 2;
-            if pt.x >= mid {
+            let divider = (rect.right - rect.left) as f32 * DropZone::SEND_FRACTION;
+            if ((pt.x - rect.left) as f32) < divider {
                 return DropZone::Send.as_wparam();
             }
         }
@@ -614,6 +616,43 @@ pub fn allowed(path: &Path) -> bool {
             )
         })
 }
+pub fn open_link(link: &crate::localsend::receive::WebLink) {
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(link.url()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
+}
+pub fn copy_link(link: &crate::localsend::receive::WebLink) -> Option<u32> {
+    unsafe {
+        let object = Item::Text(link.url().into()).data().ok()?;
+        OleSetClipboard(&object).ok()?;
+        let _ = OleFlushClipboard();
+        Some(sequence())
+    }
+}
+pub fn open_folder(path: &Path) -> bool {
+    if !path.is_absolute() || !path.is_dir() {
+        return false;
+    }
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(path),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+        .0 as usize
+            > 32
+    }
+}
 pub fn open(file: &Path) {
     if allowed(file) {
         unsafe {
@@ -673,8 +712,7 @@ mod tests {
             let root = std::env::current_dir().unwrap();
             let batch =
                 ["Cargo.toml", "Cargo.lock", "src/view.rs"].map(|name| Item::File(root.join(name)));
-            let menu = crate::view::TrayMenu::default();
-            let outgoing = selection(&menu.drag_items(&batch, 0)).expect("selection");
+            let outgoing = selection(&crate::view::TrayMenu::files(&batch)).expect("selection");
             assert_eq!(extract(&outgoing, rules), batch);
             let dest = std::env::temp_dir().join(format!("wi-batch-copy-{}", std::process::id()));
             std::fs::create_dir(&dest).unwrap();
@@ -738,7 +776,7 @@ mod tests {
                 let file = Item::File(std::env::current_dir().unwrap().join("Cargo.toml"));
                 let file_data = file.data()?;
                 let left = POINTL { x: 40, y: 0 };
-                let right = POINTL { x: 160, y: 0 };
+                let right = POINTL { x: 64, y: 0 };
                 let mut effect = DROPEFFECT_COPY;
                 let key = MODIFIERKEYS_FLAGS::default();
                 let next_zone = |message| {
@@ -750,19 +788,19 @@ mod tests {
                 };
                 target
                     .handler
-                    .DragEnter(&file_data, key, left, &mut effect)?;
+                    .DragEnter(&file_data, key, right, &mut effect)?;
                 assert_eq!(effect, DROPEFFECT_COPY);
                 assert_eq!(next_zone(OVER), DropZone::Tray);
-                target.handler.DragOver(key, right, &mut effect)?;
+                target.handler.DragOver(key, left, &mut effect)?;
                 assert_eq!(next_zone(OVER), DropZone::Send);
                 target.handler.DragLeave()?;
                 assert_eq!(next_zone(OVER), DropZone::None);
                 assert!(target.take().is_empty());
                 target
                     .handler
-                    .DragEnter(&file_data, key, right, &mut effect)?;
+                    .DragEnter(&file_data, key, left, &mut effect)?;
                 assert_eq!(next_zone(OVER), DropZone::Send);
-                target.handler.Drop(&file_data, key, right, &mut effect)?;
+                target.handler.Drop(&file_data, key, left, &mut effect)?;
                 assert!(
                     !PeekMessageW(&mut MSG::default(), Some(hwnd), OVER, OVER, PM_REMOVE).as_bool()
                 );

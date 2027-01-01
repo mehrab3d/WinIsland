@@ -80,8 +80,45 @@ pub enum Status {
         count: usize,
         paths: Arc<[PathBuf]>,
     },
+    Link(WebLink),
     Error(&'static str),
     Stopped,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebLink(String);
+impl WebLink {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(bytes).ok()?.trim();
+        let (scheme, tail) = text.split_once("://")?;
+        if !matches!(scheme.to_ascii_lowercase().as_str(), "https" | "http")
+            || text
+                .chars()
+                .any(|c| unsafe_char(c) || c.is_whitespace() || r#"\"<>"#.contains(c))
+        {
+            return None;
+        }
+        let authority = tail.split(['/', '?', '#']).next()?;
+        if authority.is_empty() || authority.contains('@') {
+            return None;
+        }
+        let uri = windows::Foundation::Uri::CreateUri(&HSTRING::from(text)).ok()?;
+        if uri.Host().ok()?.is_empty() || uri.Port().ok()? > 65535 {
+            return None;
+        }
+        Some(Self(text.to_owned()))
+    }
+    pub fn url(&self) -> &str {
+        &self.0
+    }
+    pub fn site(&self) -> &str {
+        self.0
+            .split_once("://")
+            .unwrap()
+            .1
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap()
+    }
 }
 impl Status {
     pub fn active(&self) -> bool {
@@ -359,7 +396,17 @@ impl Session {
         }
     }
     fn save(&self, file: IncomingFile, input: &mut impl BufRead, chunked: bool) -> Reply {
-        let mut temp = Temporary::new(&self.folder).map_err(|_| 500u16)?;
+        // Older paired Android builds had no URI metadata. Only inspect the
+        // single small text payload they generated, never arbitrary documents.
+        let candidate = file.meta.size <= 8192
+            && (file.meta.file_type == "text/uri-list"
+                || (self.paired
+                    && file.meta.file_type == "application/octet-stream"
+                    && file.meta.file_name == "Shared text.txt"))
+            && matches!(self.lock().status, Status::Saving { count: 1, .. });
+        let create = || Temporary::new(&self.folder, file.meta.size).map_err(|_| 500u16);
+        let mut temp = if candidate { None } else { Some(create()?) };
+        let mut text = Vec::new();
         let mut hash = Sha256::new();
         read_body(
             input,
@@ -371,7 +418,12 @@ impl Session {
                 if file.sha256.is_some() {
                     hash.update(buf);
                 }
-                temp.out.as_mut().unwrap().write_all(buf)
+                if let Some(t) = &mut temp {
+                    t.out.as_mut().unwrap().write_all(buf)
+                } else {
+                    text.extend_from_slice(buf);
+                    Ok(())
+                }
             },
         )?;
         if let Some(expected) = file.sha256
@@ -379,6 +431,26 @@ impl Session {
         {
             return Err(422);
         }
+        let mut temp = if let Some(t) = temp {
+            t
+        } else if let Some(link) = WebLink::parse(&text) {
+            let mut s = self.lock();
+            if !matches!(s.status, Status::Saving { count: 1, .. }) || s.batch.is_none() {
+                return Err(403);
+            }
+            s.status = Status::Link(link);
+            s.batch = None;
+            self.changed();
+            return Ok(Vec::new());
+        } else {
+            let mut t = create()?;
+            t.out
+                .as_mut()
+                .unwrap()
+                .write_all(&text)
+                .map_err(|_| 500u16)?;
+            t
+        };
         temp.finish().map_err(|_| 500u16)?;
         let mut s = self.lock();
         let State {
@@ -460,10 +532,10 @@ pub(crate) fn safe_name(name: &str) -> bool {
 
 struct Temporary {
     path: PathBuf,
-    out: Option<File>,
+    out: Option<io::BufWriter<File>>,
 }
 impl Temporary {
-    fn new(folder: &Path) -> io::Result<Self> {
+    fn new(folder: &Path, size: u64) -> io::Result<Self> {
         use std::os::windows::fs::MetadataExt;
         fs::create_dir_all(folder)?;
         if fs::symlink_metadata(folder)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
@@ -474,13 +546,20 @@ impl Temporary {
             secret().map_err(|_| io::Error::other("Random name unavailable"))?
         ));
         let out = File::create_new(&path)?;
+        // TLS often yields short reads. Coalesce disk writes while still
+        // checking cancellation and the checksum on every read.
+        let capacity = size.min(128 * 1024) as usize;
         Ok(Self {
             path,
-            out: Some(out),
+            out: Some(io::BufWriter::with_capacity(capacity, out)),
         })
     }
     fn finish(&mut self) -> io::Result<()> {
-        self.out.take().unwrap().sync_all()?;
+        // Drain the final partial buffer before syncing or publishing.
+        let mut out = self.out.take().unwrap();
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        drop(out);
         // Keep Windows' downloaded-file warning when the volume supports streams.
         let mut zone = self.path.as_os_str().to_owned();
         zone.push(":Zone.Identifier");
@@ -522,7 +601,10 @@ impl Temporary {
 }
 impl Drop for Temporary {
     fn drop(&mut self) {
-        self.out.take();
+        // An aborted transfer has no reason to flush its pending bytes.
+        if let Some(out) = self.out.take() {
+            drop(out.into_parts());
+        }
         if !self.path.as_os_str().is_empty() {
             let _ = fs::remove_file(&self.path);
         }

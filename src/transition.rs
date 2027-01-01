@@ -6,8 +6,7 @@ use crate::{
 };
 use winisland::Spring;
 
-// Header, four other activity rows, tray summary, up to eleven additional
-// files, and a little headroom for spring motion.
+// Leave headroom for concurrent activities, folders and spring motion.
 pub const MAX_HEIGHT: f32 = 768.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -26,6 +25,7 @@ pub struct Layout {
     pub height: f32,
     pub bubble: Panel,
     pub card: Panel,
+    pub folders: Panel,
     pub dy: f32,
     pub bridge: bool,
 }
@@ -160,13 +160,14 @@ pub struct Scene {
     lower_y: Spring,
     card_w: Spring,
     card_h: Spring,
-    disclosure: Spring,
+    folders: Spring,
 }
 impl Default for Scene {
     fn default() -> Self {
         Self {
             view: View {
                 accent: crate::accent::Accent::default().foreground(),
+                top_radius: crate::prefs::DEFAULT_TOP_RADIUS,
                 ..View::default()
             },
             open: false,
@@ -184,7 +185,7 @@ impl Default for Scene {
             lower_y: Spring::new(0.),
             card_w: Spring::new(288.),
             card_h: Spring::new(62.),
-            disclosure: Spring::new(0.),
+            folders: Spring::new(0.),
         }
     }
 }
@@ -200,7 +201,7 @@ impl Scene {
                 0.
             });
         }
-        if prev.list.menu.expanded != self.view.list.menu.expanded {
+        if prev.folders.is_some() != self.view.folders.is_some() {
             self.animating = true;
         }
         let open_changed = self.open != m.open;
@@ -304,8 +305,8 @@ impl Scene {
             }
         };
         advance(
-            &mut self.disclosure,
-            if self.view.list.menu.expanded { 1. } else { 0. },
+            &mut self.folders,
+            if self.view.folders.is_some() { 1. } else { 0. },
             620.,
             46.,
         );
@@ -367,9 +368,6 @@ impl Scene {
     pub fn shared_bubble(&self) -> bool {
         self.swap.shared_bubble
     }
-    pub fn disclosure(&self) -> f32 {
-        (self.disclosure.position() as f32).clamp(0., 1.)
-    }
     pub fn bar_alpha(&self) -> f32 {
         self.bar_alpha
     }
@@ -389,14 +387,19 @@ impl Scene {
         let travel = (self.lower_y.position() as f32).clamp(0., 1.08);
         // Bound the whole footprint to the dynamic DIB, including the
         // shoulders and any in-flight card below a collapsing large shell.
-        s.width = s.width.min(400. - extra);
+        let margin = if self.view.floating {
+            10.
+        } else {
+            f32::from(self.view.top_radius).max(10.)
+        };
+        s.width = s.width.min(420. - 2. * margin - extra);
         s.height = s
             .height
             .min((MAX_HEIGHT - 4. * travel - 80. * t) / (1. + travel - t));
         let (w, h) = (s.width, s.height);
         let cw = w + (self.card_w.position() as f32 - w) * t;
         let ch = h + (self.card_h.position() as f32 - h) * t;
-        let width = (w + extra).max(cw) + 20.;
+        let width = (w + extra).max(cw) + 2. * margin;
         let left = (width - w - extra) * 0.5;
         let card = Panel {
             x: (width - cw) * 0.5,
@@ -412,7 +415,19 @@ impl Scene {
             h: 2. * radius,
             alpha: opacity(p),
         };
-        let height = h.max(card.y + ch).max(bubble.y + bubble.h);
+        let reveal = (self.folders.position() as f32).clamp(0., 1.);
+        let folders = Panel {
+            x: left,
+            y: h + crate::view::FOLDER_SPACE * reveal - crate::view::FOLDER_HEIGHT,
+            w,
+            h: crate::view::FOLDER_HEIGHT,
+            alpha: opacity(reveal),
+        };
+        let height = h
+            .max(card.y + ch)
+            .max(bubble.y + bubble.h)
+            .max(folders.y + folders.h)
+            .min(MAX_HEIGHT);
         Layout {
             shell: s,
             left,
@@ -420,6 +435,7 @@ impl Scene {
             height,
             bubble,
             card,
+            folders,
             dy: self.swap.ink.dy,
             bridge: self.animating
                 && !self.reduced
@@ -463,6 +479,40 @@ mod tests {
             }
         }
         panic!("still animating");
+    }
+    #[test]
+    fn quick_folders_slide_independently_and_snap_with_reduced_motion() {
+        let mut scene = Scene::default();
+        let mut motion = Motion::default();
+        motion.set_open(true);
+        let plain = view(None);
+        motion.expanded = plain.size(true, &Options::default());
+        let mut shape = motion.step(0.);
+        for _ in 0..180 {
+            shape = motion.step(1. / 60.);
+        }
+        scene.update(plain.clone(), &motion, false);
+        let mut pinned = plain.clone();
+        pinned.folders = Some(crate::view::FolderStrip::new(&Options::default(), 0));
+        for reduced in [false, true] {
+            motion.reduced = reduced;
+            scene.update(pinned.clone(), &motion, true);
+            scene.step(1. / 60., &motion);
+            let first = scene.layout(shape);
+            assert_eq!(
+                first.height == shape.height + crate::view::FOLDER_SPACE,
+                reduced
+            );
+            assert!(!scene.exiting());
+            settle(&mut scene, &motion);
+            let layout = scene.layout(shape);
+            assert_eq!(layout.shell.height, shape.height);
+            assert_eq!(layout.folders.alpha, 1.);
+            assert_eq!(layout.height, shape.height + crate::view::FOLDER_SPACE);
+            scene.update(plain.clone(), &motion, true);
+            settle(&mut scene, &motion);
+            assert_eq!(scene.layout(shape).height, shape.height);
+        }
     }
     #[test]
     fn equalizer_moves_independently_without_keeping_transitions_running() {
@@ -784,7 +834,7 @@ mod tests {
         let m = Motion::default();
         let mut scene = Scene::default();
         scene.update(view(Some(&Headphones(true))), &m, false);
-        scene.update(view(Some(&Charger(true))), &m, true);
+        scene.update(view(Some(&Headphones(false))), &m, true);
         for _ in 0..10 {
             scene.step(0.016, &m);
             assert!(scene.shared_card());

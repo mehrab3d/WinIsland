@@ -5,6 +5,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.IOException
 
 class ProtocolTest {
     private val fp = "AB01".repeat(16)
@@ -13,7 +14,9 @@ class ProtocolTest {
     private var folder = saved
     private var free = 1L shl 34
     private var released = 0
-    private val protocol = Protocol("{}", { peer,_ -> peer == fp }, {
+    private var required = 0L
+    private val protocol = Protocol("{}", { peer,_ -> peer == fp }, { bytes ->
+        required = bytes
         val target = folder
         Destination(free, { released++ }) { item, body, _ -> copyExactly(body, target, item.size) {} }
     }, { millis })
@@ -56,6 +59,7 @@ class ProtocolTest {
             .put("size",3).put("fileName","notes.txt"))
         val response = post("prepare-upload",JSONObject().put("info",JSONObject().put("fingerprint",fp))
             .put("files",files).toString())
+        assertEquals(8_388_608L + 6,required)
         post(route(response),"one")
         assertEquals(0,released)
         folder = ByteArrayOutputStream()
@@ -66,6 +70,16 @@ class ProtocolTest {
         assertEquals(2,released)
         assertEquals("onetwo",saved.toString())
         assertEquals("new",folder.toString())
+    }
+    @Test fun storageOnlyQueriesReclaimableSpaceWhenNecessary() {
+        var queries = 0
+        val allocatable = { queries++; 30L }
+        assertEquals(20L,availableForBatch(19,20,allocatable))
+        assertEquals(20L,availableForBatch(20,20,allocatable))
+        assertEquals(0,queries)
+        assertEquals(30L,availableForBatch(21,20,allocatable))
+        assertEquals(1,queries)
+        assertEquals(20L,availableForBatch(21,20) { throw IOException() })
     }
     @Test fun storageCheckUsesTheSelectedDestination() {
         free = 8_388_608L

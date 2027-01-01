@@ -219,10 +219,10 @@ class ReceiverService : Service() {
                     else if (pin == peer && settings.getString("pc","") == alias) true
                     else settings.edit().putString("pin",peer).putString("pc",alias).commit()
                 }
-            }, {
+            }, { required ->
                 val folder = ReceiveFolder.begin(this)
                 val free = try {
-                    folder.available(this)
+                    folder.available(this,required)
                 } catch (_: Exception) {
                     ReceiveFolder.end(this,folder)
                     folderUnavailable(folder)

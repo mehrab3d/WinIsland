@@ -25,6 +25,7 @@ class ShareActivity : Activity() {
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
+        if (saved == null) Updates.schedule(this)
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -83,13 +84,17 @@ class ShareActivity : Activity() {
             val clip = intent.clipData
             if (clip == null) emptyList() else (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
         }
+        val single = uris.singleOrNull()
+        if (single != null && (single.scheme.equals("https",true) || single.scheme.equals("http",true))) {
+            return listOf(sharedText(single.toString()))
+        }
         if (uris.isEmpty()) {
             val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
             if (text.isBlank()) throw ShareProblem("This app did not share a readable file.")
-            val data = text.toByteArray()
-            return listOf(SharedFile("Shared text.txt",data.size.toLong()) { data.inputStream() })
+            return listOf(sharedText(text))
         }
         if (uris.size !in 1..128) throw ShareProblem("Choose up to 128 files at once.")
+        val cache = SharedFileCache()
         return uris.mapIndexed { i, uri ->
             if (uri.scheme != "content" || uri.authority.isNullOrBlank() ||
                 uri.authority?.substringAfterLast('@') == "$packageName.updates") throw IOException()
@@ -107,22 +112,15 @@ class ShareActivity : Activity() {
                     }
             }
             val open = { contentResolver.openInputStream(uri) ?: throw IOException() }
-            val length = size?.takeIf { it >= 0 } ?: contentResolver.openAssetFileDescriptor(uri,"r")?.use {
-                it.length.takeIf { n -> n >= 0 }
-            } ?: open().use { input ->
-                // Cloud providers sometimes omit SIZE. Count without buffering the whole file.
-                val buf = ByteArray(65536)
-                var n = 0L
-                while (true) {
-                    if (Thread.interrupted()) throw InterruptedIOException()
-                    val read = input.read(buf)
-                    if (read <= 0) break
-                    n += read
-                }
-                n
-            }
+            val safeName = windowsName(name,i+1)
+            val length = size?.takeIf { it >= 0 } ?: contentResolver.openAssetFileDescriptor(uri,"r")?.use { descriptor ->
+                // A provider may already be streaming data into this descriptor.
+                // Count from it directly instead of opening the same URI again.
+                descriptor.length.takeIf { it >= 0 }
+                    ?: return@mapIndexed cache.measure(safeName, descriptor.createInputStream(), open)
+            } ?: return@mapIndexed cache.measure(safeName, open = open)
             if (length !in 0..(1L shl 42)) throw ShareProblem("This file is too large.")
-            SharedFile(windowsName(name,i+1),length,open)
+            SharedFile(safeName,length,open = open)
         }
     }
 
@@ -146,6 +144,10 @@ class ShareActivity : Activity() {
                 detail.text = selection.take(3).joinToString("\n") { it.name } + more + "\n\n$total"
                 primary.visibility = View.VISIBLE
                 primary.text = if (selection.size == 1) "Send file" else "Send " + selection.size + " files"
+                selection.singleOrNull()?.takeIf { it.fileType == "text/uri-list" }?.let {
+                    detail.text = it.open().bufferedReader().use { reader -> reader.readText() }.take(160)
+                    primary.text = "Send link"
+                }
                 primary.setOnClickListener { send(selection) }
             }
         }
@@ -184,6 +186,10 @@ class ShareActivity : Activity() {
                 if (error == null) {
                     title.text = if (files.size == 1) "File sent" else "Sent " + files.size + " files"
                     detail.text = "Saved to the folder selected on your PC."
+                    if (files.singleOrNull()?.fileType == "text/uri-list") {
+                        title.text = "Link sent"
+                        detail.text = "Choose Open or Copy on your PC."
+                    }
                     cancel.visibility = View.GONE
                     primary.text = "Done"
                     primary.visibility = View.VISIBLE

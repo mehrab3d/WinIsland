@@ -20,6 +20,11 @@ private const val DEFAULT_NAME = "Downloads / WinIsland"
 private const val ACCESS = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 internal const val FOLDER_KEY = "receiveTree"
 
+// Querying reclaimable space can involve scanning app caches. Only do that
+// when the batch (including its reserve) won't fit in immediately free space.
+internal inline fun availableForBatch(required: Long, free: Long, allocatable: () -> Long): Long =
+    if (free >= required) free else runCatching(allocatable).getOrDefault(free)
+
 private fun Uri.directory(): Uri = DocumentsContract.buildDocumentUriUsingTree(this, DocumentsContract.getTreeDocumentId(this))
 
 private fun ContentResolver.folderName(tree: Uri): String {
@@ -36,12 +41,14 @@ internal data class ReceiveFolder(val tree: Uri?, val label: String) {
         else Intent(Intent.ACTION_VIEW).setDataAndType(tree.directory(), Document.MIME_TYPE_DIR)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
-    fun available(context: Context): Long {
+    fun available(context: Context, required: Long): Long {
         val storage = context.getSystemService(StorageManager::class.java)
         if (tree == null) {
             val volume = Environment.getExternalStorageDirectory()
-            return runCatching { storage.getAllocatableBytes(storage.getUuidForPath(volume)) }
-                .getOrElse { StatFs(volume.absolutePath).availableBytes }
+            val free = StatFs(volume.absolutePath).availableBytes
+            return availableForBatch(required, free) {
+                storage.getAllocatableBytes(storage.getUuidForPath(volume))
+            }
         }
         context.contentResolver.folderName(tree) // Check permission before accepting a new batch.
         // A provider may be remote or on removable storage. Only check a

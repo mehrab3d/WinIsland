@@ -180,7 +180,7 @@ impl Inbox {
         }
         matches!(
             status,
-            Status::Done { .. } | Status::Saving { .. } | Status::Error(_)
+            Status::Link(_) | Status::Done { .. } | Status::Saving { .. } | Status::Error(_)
         )
         .then_some(status)
     }

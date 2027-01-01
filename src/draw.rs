@@ -23,7 +23,7 @@ mod shadow;
 mod update;
 use crate::{
     transition::{Layout, MAX_HEIGHT, Panel, Scene},
-    view::{self, Action, HEADER_HEIGHT, ITEM_HEIGHT, Indicator, Line, ROW_HEIGHT},
+    view::{self, Action, HEADER_HEIGHT, Indicator, Line, ROW_HEIGHT},
 };
 pub use update::{PillFrame, PillHit};
 
@@ -149,6 +149,7 @@ pub struct Painter {
     dash: ID2D1StrokeStyle,
     text: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    folder_text: IDWriteTextFormat,
     badge: IDWriteTextFormat,
     surface: Surface,
     pub scale: f32,
@@ -184,6 +185,15 @@ impl Painter {
             };
             let text = format(13.26, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
             let small = format(12., DWRITE_FONT_WEIGHT(550))?;
+            let folder_text = format(11.5, DWRITE_FONT_WEIGHT(550))?;
+            let ellipsis = write.CreateEllipsisTrimmingSign(&folder_text)?;
+            folder_text.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                },
+                &ellipsis,
+            )?;
             let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -216,6 +226,7 @@ impl Painter {
                 dash,
                 text,
                 small,
+                folder_text,
                 badge: format(8.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 surface,
                 scale,
@@ -234,6 +245,7 @@ impl Painter {
         let r = s.radius.min(y * 0.5);
         let k = 0.5522848;
         let detached = self.scene.view.floating || s.offset > 3.;
+        let top = f32::from(self.scene.view.top_radius).min(y - r);
         // Join both shoulders to the body in one path so there is no seam.
         unsafe {
             let path = self.factory.CreatePathGeometry()?;
@@ -254,12 +266,12 @@ impl Painter {
                     pt(right, r),
                 );
             } else {
-                sink.BeginFigure(pt(x - 10., 0.), D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLine(pt(right + 10., 0.));
+                sink.BeginFigure(pt(x - top, 0.), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(pt(right + top, 0.));
                 curve(
-                    pt(right + 10. * (1. - k), 0.),
-                    pt(right, 10. * (1. - k)),
-                    pt(right, 10.),
+                    pt(right + top * (1. - k), 0.),
+                    pt(right, top * (1. - k)),
+                    pt(right, top),
                 );
             }
             sink.AddLine(pt(right, y - r));
@@ -278,11 +290,11 @@ impl Painter {
                 sink.AddLine(pt(x, r));
                 curve(pt(x, r * (1. - k)), pt(x + r * (1. - k), 0.), pt(x + r, 0.));
             } else {
-                sink.AddLine(pt(x, 10.));
+                sink.AddLine(pt(x, top));
                 curve(
-                    pt(x, 10. * (1. - k)),
-                    pt(x - 10. + 10. * k, 0.),
-                    pt(x - 10., 0.),
+                    pt(x, top * (1. - k)),
+                    pt(x - top * (1. - k), 0.),
+                    pt(x - top, 0.),
                 );
             }
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
@@ -318,10 +330,11 @@ impl Painter {
         Ok(())
     }
 
-    fn expanded(&self, s: Shape, left: f32) -> Result<()> {
+    fn expanded(&self, s: Shape, left: f32) {
         let (t, b) = (&self.target, &self.ink);
         let accent = self.scene.displayed().accent;
-        for r in view::View::header(left, s.width) {
+        for r in self.scene.view.header(left, s.width) {
+            let selected = r.action == Action::Folders && self.scene.view.folders.is_some();
             let gear = r.action == Action::Settings;
             let bounds = rect(r.x, r.y, r.x + r.w, r.y + r.h);
             let y = r.y + r.h * 0.5;
@@ -334,7 +347,14 @@ impl Painter {
             unsafe {
                 self.color(
                     if gear { 0xffffff } else { accent },
-                    s.alpha * if gear { 0.1 } else { 0.15 },
+                    s.alpha
+                        * if gear {
+                            0.1
+                        } else if selected {
+                            1.
+                        } else {
+                            0.15
+                        },
                 );
                 t.FillRoundedRectangle(&round(bounds, 16.), b);
                 if gear {
@@ -350,13 +370,11 @@ impl Painter {
                     continue;
                 }
                 let receive = r.action == Action::Receive;
-                let icon = if r.w < 85. {
-                    x
-                } else if receive {
-                    x - 27.
-                } else {
-                    x - 21.
-                };
+                if r.action == Action::Folders {
+                    self.folder_icon(x, y, if selected { 0 } else { accent }, s.alpha);
+                    continue;
+                }
+                let icon = x;
                 self.color(accent, s.alpha);
                 let stroke = |ax, ay, bx, by| {
                     t.DrawLine(pt(icon + ax, y + ay), pt(icon + bx, y + by), b, 1.6, None);
@@ -381,14 +399,89 @@ impl Painter {
                     stroke(4.5, -3.5, 5.8, -4.8);
                     stroke(0., 1., 2., -1.5);
                 }
-                if r.w >= 85. {
+            }
+        }
+    }
+    fn folder_icon(&self, x: f32, y: f32, rgb: u32, alpha: f32) {
+        self.color(rgb, alpha);
+        unsafe {
+            self.target.FillRoundedRectangle(
+                &round(rect(x - 8., y - 6.5, x - 0.5, y - 1.), 1.8),
+                &self.ink,
+            );
+            self.target.FillRoundedRectangle(
+                &round(rect(x - 8., y - 4.5, x + 8., y + 6.5), 2.),
+                &self.ink,
+            );
+            self.color(0, alpha * 0.24);
+            self.target
+                .DrawLine(pt(x - 8., y - 2.), pt(x + 8., y - 2.), &self.ink, 1., None);
+        }
+    }
+    fn folder_strip(&self, panel: Panel) -> Result<()> {
+        let view = &self.scene.view;
+        let Some(strip) = &view.folders else {
+            return Ok(());
+        };
+        let a = panel.alpha;
+        if a <= 0. {
+            return Ok(());
+        }
+        if strip.labels.is_empty() {
+            self.color(0xced5d9, a);
+            self.label(
+                "Pin your first folder",
+                &self.small,
+                rect(
+                    panel.x + 24.,
+                    panel.y,
+                    panel.x + panel.w - 54.,
+                    panel.y + panel.h,
+                ),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+        }
+        for r in strip.regions(panel) {
+            let x = r.x + r.w * 0.5;
+            let y = r.y + r.h * 0.5;
+            let stroke = |ax, ay, bx, by| unsafe {
+                self.target
+                    .DrawLine(pt(x + ax, y + ay), pt(x + bx, y + by), &self.ink, 1.9, None);
+            };
+            match r.action {
+                Action::OpenFolder(index) => {
+                    self.folder_icon(x, y - 9., view.accent, a);
+                    self.color(0xf2f5f7, a);
                     self.label(
-                        if receive { "Receive" } else { "Timer" },
-                        &self.small,
-                        rect(r.x + 21., r.y, r.x + r.w - 1., r.y + r.h),
+                        &strip.labels[index - strip.first],
+                        &self.folder_text,
+                        rect(r.x + 3., y + 1., r.x + r.w - 3., y + 22.),
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                     )?;
                 }
+                Action::ScrollFolders(direction) => {
+                    self.color(0xc2c8cc, a);
+                    let dx = direction as f32 * 2.5;
+                    stroke(-dx, -5., dx, 0.5);
+                    stroke(-dx, 5., dx, -0.5);
+                }
+                Action::AddFolder => {
+                    self.color(view.accent, a);
+                    unsafe {
+                        self.target.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: pt(x, y),
+                                radiusX: 17.,
+                                radiusY: 17.,
+                            },
+                            &self.ink,
+                        );
+                    }
+                    self.color(0, a);
+                    stroke(-6., 0., 6., 0.);
+                    stroke(0., -6., 0., 6.);
+                }
+                _ => unreachable!(),
             }
         }
         Ok(())
@@ -512,18 +605,6 @@ impl Painter {
                         );
                     }
                 }
-            } else if *action == Action::ToggleTray {
-                // Rotate around the button center, including on reversal.
-                let angle = self.scene.disclosure() * std::f32::consts::PI;
-                let (sin, cos) = angle.sin_cos();
-                let cx = (bounds.left + bounds.right) * 0.5;
-                let p = |dx: f32, dy: f32| pt(cx + dx * cos - dy * sin, y + dy * cos + dx * sin);
-                unsafe {
-                    self.target
-                        .DrawLine(p(-5., -2.5), p(0., 2.5), &self.ink, 1.8, None);
-                    self.target
-                        .DrawLine(p(0., 2.5), p(5., -2.5), &self.ink, 1.8, None);
-                }
             } else {
                 self.label(title, &self.small, bounds, DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
@@ -565,34 +646,13 @@ impl Painter {
             }
             left += 60.;
         }
-        if let Action::File(index) = l.primary
-            && !self.scene.exiting()
-        {
-            let name = if l.sub.is_empty() { &l.label } else { &l.sub };
-            self.tray_preview(index, name, left, y, a)?;
-            left += previews::PREVIEW_SIZE + 8.;
-        }
         if right <= left + 8. {
             return Ok(());
         }
         let max = ((right - left - 5.) / 7.5).max(1.) as usize;
-        let file = matches!(l.primary, Action::File(_));
-        if file && l.sub.is_empty() {
-            self.color(l.tint, a);
-            return self.label(
-                &view::item_name(&l.label, max),
-                &self.small,
-                rect(left, area.top, right - 4., area.bottom),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            );
-        }
         self.color(l.tint, a);
         self.label(
-            &if file {
-                l.label.clone()
-            } else {
-                view::short(&l.label, max)
-            },
+            &view::short(&l.label, max),
             &self.text,
             rect(
                 left,
@@ -609,11 +669,7 @@ impl Painter {
         if !l.sub.is_empty() {
             self.color(0xaebac4, a);
             self.label(
-                &if file {
-                    view::item_name(&l.sub, max)
-                } else {
-                    view::short(&l.sub, max)
-                },
+                &view::short(&l.sub, max),
                 &self.small,
                 rect(
                     left,
@@ -792,77 +848,163 @@ impl Painter {
             }
         }
     }
-    fn split_drop(&self, layout: Layout, zone: crate::transfer::DropZone, a: f32) -> Result<()> {
+    fn drop_panel(&self, layout: Layout, a: f32) -> Result<()> {
+        use crate::transfer::DropZone;
+        let v = self.scene.displayed();
+        let p = v.panel(layout);
         let (left, w, h, dy) = (
             layout.left,
             layout.shell.width,
-            layout.shell.height,
-            layout.dy,
+            layout.shell.height - v.tray_y(),
+            p.y,
         );
-        let pad = 12.;
-        let gap = 10.;
-        let half = ((w - pad * 2. - gap) * 0.5).max(40.);
-        let top = dy + pad;
-        let bottom = dy + h - pad;
-        let boxes = [
-            (
-                rect(left + pad, top, left + pad + half, bottom),
-                "File tray",
-                zone == crate::transfer::DropZone::Tray,
-                true,
-            ),
-            (
-                rect(left + pad + half + gap, top, left + w - pad, bottom),
-                "Send",
-                zone == crate::transfer::DropZone::Send,
-                false,
-            ),
-        ];
-        let accent = self.scene.displayed().accent;
-        let surface = blend(0x0d0e12, accent, 0.12);
-        for (b, text, active, is_tray) in boxes {
-            let rr = round(b, 20.);
-            let (icon_rgb, text_rgb, cutout_rgb) = if active {
-                self.color(0x04070d, a * 0.96);
-                unsafe {
-                    self.target.FillRoundedRectangle(&rr, &self.ink);
-                }
-                self.color(accent, a * 0.90);
-                unsafe {
-                    self.target
-                        .DrawRoundedRectangle(&rr, &self.ink, 2.0, &self.dash);
-                }
-                (accent, accent, 0x04070d)
-            } else {
-                self.color(surface, a);
-                unsafe {
-                    self.target.FillRoundedRectangle(&rr, &self.ink);
-                }
-                self.color(accent, a * 0.20);
-                unsafe {
-                    self.target.DrawRoundedRectangle(&rr, &self.ink, 1.0, None);
-                }
-                (blend(surface, accent, 0.8), 0xdce6f2, surface)
-            };
-            let ix = b.left + 29.;
-            let card_height = b.bottom - b.top;
-            let iy = b.top + (card_height * 0.5).min(31.);
-            let icon_alpha = a * ((card_height - 16.) / 12.).clamp(0., 1.);
-            if is_tray {
-                self.tray_icon(ix, iy, icon_rgb, cutout_rgb, icon_alpha);
-            } else {
-                self.wave_icon(ix, iy, icon_rgb, icon_alpha);
+        let a = a * ((w - 205.) / 92.).clamp(0., 1.) * ((h - 54.) / 40.).clamp(0., 1.);
+        if a <= 0. {
+            return Ok(());
+        }
+        let muted = 0xb1b5bd;
+        let bright = 0xf2f5fa;
+        self.tray_icon(left + 25., dy + 19., v.accent, 0x000000, a);
+        self.color(bright, a);
+        self.label(
+            "File tray",
+            &self.small,
+            rect(left + 42., dy + 3., left + 130., dy + 35.),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        self.color(muted, a);
+        let count = match v.drop_count {
+            0 => "Empty".into(),
+            1 => "1 item".into(),
+            n => format!("{n} items"),
+        };
+        self.label(
+            &count,
+            &self.small,
+            rect(left + w - 96., dy + 3., left + w - 18., dy + 35.),
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )?;
+        let (top, bottom) = (dy + 38., p.bottom);
+        let mid = (top + bottom) * 0.5;
+        let ink = a * ((bottom - top - 45.) / 35.).clamp(0., 1.);
+        let divider = p.divider;
+        if v.split_drop {
+            let active = v.drop_zone == DropZone::Send;
+            let area = rect(left + 12., top, divider - 4., bottom);
+            let tint = if active { v.accent } else { bright };
+            self.color(tint, a * if active { 0.17 } else { 0.045 });
+            unsafe {
+                self.target
+                    .FillRoundedRectangle(&round(area, 16.), &self.ink);
             }
-            if card_height <= 72. {
-                continue;
-            }
-            self.color(text_rgb, a * ((card_height - 72.) / 12.).min(1.));
+            self.wave_icon((area.left + area.right) * 0.5, mid - 11., tint, ink);
+            self.color(tint, ink);
             self.label(
-                text,
-                &self.text,
-                rect(b.left + 19., b.top + 48., b.right - 12., b.bottom - 12.),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
+                "Send",
+                &self.small,
+                rect(area.left, mid + 3., area.right, mid + 25.),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
+        }
+        let (x, end) = (p.start, p.end);
+        let tray = round(rect(x, top, end, bottom), 16.);
+        let active = v.has_tray() || v.drop_zone == DropZone::Tray;
+        let tint = if active { v.accent } else { muted };
+        let fill = if active {
+            blend(0x030405, v.accent, 0.065)
+        } else {
+            0x090a0c
+        };
+        unsafe {
+            self.color(fill, a);
+            self.target.FillRoundedRectangle(&tray, &self.ink);
+            self.color(tint, a * if active { 0.75 } else { 0.34 });
+            self.target
+                .DrawRoundedRectangle(&tray, &self.ink, 1.5, &self.dash);
+        }
+        if v.drop_count == 0 {
+            self.tray_icon((x + end) * 0.5, mid - 11., tint, fill, ink);
+            self.color(bright, ink);
+            self.label(
+                "Drop files here",
+                &self.small,
+                rect(x, mid + 3., end, mid + 25.),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+        } else {
+            let clip = rect(x + 6., top + 2., end - 6., bottom - 2.);
+            unsafe {
+                self.target
+                    .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+            let draw = || -> Result<()> {
+                for (i, name) in v.drop_items.iter().enumerate() {
+                    let start = p.tile(i);
+                    if start + p.cell <= clip.left || start >= clip.right {
+                        continue;
+                    }
+                    let cx = start + p.cell * 0.5;
+                    self.tray_preview(i, name, cx, mid - 11., p.cell, ink)?;
+                    self.color(bright, ink);
+                    self.label(
+                        &view::item_name(name, 10),
+                        &self.small,
+                        rect(start + 1., mid + 12., start + p.cell - 1., mid + 34.),
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    )?;
+                    if v.has_tray() {
+                        let r = p.remove(i);
+                        if r.x >= clip.left
+                            && r.x + r.w <= clip.right + 0.01
+                            && start + p.cell * 0.5 >= clip.left
+                        {
+                            let (cx, cy) = (r.x + 10., r.y + 10.);
+                            unsafe {
+                                self.color(0xffffff, 0.09 * ink);
+                                self.target.FillRoundedRectangle(
+                                    &round(rect(cx - 7., cy - 7., cx + 7., cy + 7.), 7.),
+                                    &self.ink,
+                                );
+                                self.color(muted, ink);
+                                for d in [-2.5, 2.5] {
+                                    self.target.DrawLine(
+                                        pt(cx - 2.5, cy - d),
+                                        pt(cx + 2.5, cy + d),
+                                        &self.ink,
+                                        1.2,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let result = draw();
+            unsafe {
+                self.target.PopAxisAlignedClip();
+            }
+            result?;
+            if v.has_tray() && v.max_offset() > 0 {
+                let unit = (end - x - 32.) / v.drop_count as f32;
+                let pos = x + 16. + p.offset * unit;
+                self.color(tint, 0.52 * ink);
+                unsafe {
+                    self.target.FillRoundedRectangle(
+                        &round(
+                            rect(
+                                pos,
+                                bottom - 6.,
+                                pos + unit * v.columns() as f32,
+                                bottom - 4.,
+                            ),
+                            1.,
+                        ),
+                        &self.ink,
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -946,8 +1088,8 @@ impl Painter {
         let (left, w, h, dy) = (layout.left, s.width, s.height, layout.dy);
         s.alpha = scene.content_opacity(s);
         let a = s.alpha * scene.alpha();
-        if v.drop_target && v.split_drop {
-            self.split_drop(layout, v.drop_zone, a)?;
+        if v.drop_target {
+            self.drop_panel(layout, a)?;
             return Ok(());
         }
         if let Some((kind, _)) = v.level {
@@ -977,7 +1119,7 @@ impl Painter {
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
         } else if s.open && !v.drop_target {
-            self.expanded(s, left)?;
+            self.expanded(s, left);
             for (i, l) in v.lines.iter().enumerate() {
                 let y = HEADER_HEIGHT - 2. + i as f32 * ROW_HEIGHT + dy;
                 let reveal = ((h - y - 30.) / 12.).clamp(0., 1.);
@@ -994,55 +1136,20 @@ impl Painter {
                         None,
                     );
                 }
-                self.line(
-                    l,
-                    rect(left, y, left + w, y + ROW_HEIGHT),
-                    a * reveal,
-                    false,
-                )?;
-            }
-            for (i, l) in v.list.rows.iter().enumerate() {
-                let y = v.item_y(i, dy);
-                let reveal = ((h - y - ITEM_HEIGHT + 8.) / 9.).clamp(0., 1.) * scene.disclosure();
-                if reveal <= 0. {
-                    break;
-                }
-                self.color(0xffffff, 0.10 * a * reveal);
-                unsafe {
-                    self.target.DrawLine(
-                        pt(left + 16., y),
-                        pt(left + w - 16., y),
-                        &self.ink,
-                        0.8,
-                        None,
-                    );
-                }
-                self.line(
-                    l,
-                    rect(left, y, left + w, y + ITEM_HEIGHT),
-                    a * reveal,
-                    false,
-                )?;
-            }
-            if v.list.menu.expanded && v.list.max_first() > 0 {
-                let top = v.base_height() - ROW_HEIGHT;
-                let span = (h - top - 12.).max(0.);
-                let unit = span / v.list.total as f32;
-                let y = top + unit * v.list.menu.first as f32;
-                let x = left + w - 7.;
-                self.color(0xffffff, 0.34 * a * scene.disclosure());
-                unsafe {
-                    self.target.FillRoundedRectangle(
-                        &round(
-                            rect(x, y, x + 2., y + unit * (v.list.rows.len() + 1) as f32),
-                            1.,
-                        ),
-                        &self.ink,
-                    );
+                if v.has_tray() && i + 1 == v.lines.len() {
+                    self.drop_panel(layout, a)?;
+                } else {
+                    self.line(
+                        l,
+                        rect(left, y, left + w, y + ROW_HEIGHT),
+                        a * reveal,
+                        false,
+                    )?;
                 }
             }
         } else if let Some(l) = v.lines.first() {
-            self.line(l, rect(left, dy, left + w, h + dy), a, false)?;
+            let reveal = l.reveal(w);
+            self.line(l, rect(left, dy, left + w, h + dy), a * reveal, false)?;
         } else if a > 0. && v.is_idle(s.open) {
             if v.shows_status(s.open) {
                 self.idle_status(rect(left, 0., left + w, h), a, v.shows_eyes(s.open))?;
@@ -1080,7 +1187,9 @@ impl Painter {
             && r.action == action
             && r.w > 2.
             && r.h > 2.
-            && (r.y + r.h <= h + 2. || v.card.is_some())
+            && (r.y + r.h <= h + 2.
+                || v.card.is_some()
+                || (r.action.is_folder_item() && layout.folders.alpha > 0.9))
         {
             let outline = round(
                 rect(r.x + 1., r.y + 1., r.x + r.w - 1., r.y + r.h - 1.),
@@ -1097,7 +1206,9 @@ impl Painter {
         if !scene.exiting()
             && let Some(index) = scene.view.focus
             && let Some(r) = scene.view.regions(layout).get(index)
-            && (r.y + r.h <= h + 2. || v.card.is_some())
+            && (r.y + r.h <= h + 2.
+                || v.card.is_some()
+                || (r.action.is_folder_item() && layout.folders.alpha > 0.9))
         {
             self.color(v.accent, a);
             unsafe {
@@ -1141,9 +1252,29 @@ impl Painter {
     fn paint_layout(&self, layout: Layout, eyes: &Eyes) -> Result<()> {
         let s = layout.shell;
         let path = self.outline(layout.shell, layout.left)?;
+        let strip_result;
         unsafe {
             self.target.BeginDraw();
             self.target.Clear(Some(&D2D1_COLOR_F::default()));
+            let folders = layout.folders;
+            if folders.alpha > 0. {
+                // Layered windows pass fully transparent pixels to the desktop.
+                // Keep the small gap traversable even with immediate collapse.
+                if folders.y > s.height {
+                    self.color(0, 1. / 255.);
+                    self.target.FillRectangle(
+                        &rect(
+                            folders.x + 18.,
+                            s.height - 1.,
+                            folders.x + folders.w - 18.,
+                            folders.y + 1.,
+                        ),
+                        &self.ink,
+                    );
+                }
+                self.panel(folders, folders.h * 0.5);
+            }
+            strip_result = self.folder_strip(folders);
             self.panel(layout.card, 22.);
             self.panel(layout.bubble, layout.bubble.w * 0.5);
             self.color(0, 1.);
@@ -1159,7 +1290,7 @@ impl Painter {
         unsafe {
             self.target.EndDraw(None, None)?;
         }
-        result
+        strip_result.and(result)
     }
     // Keep the smaller idle buffers until a tall tray actually needs more space.
     fn ensure_height(&mut self, height: f32) -> Result<()> {
@@ -1371,6 +1502,49 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn top_edge_radius_only_changes_the_attached_corners() -> Result<()> {
+        let mut p = Painter::new(192)?;
+        let eyes = Eyes::default();
+        let shape = Shape {
+            width: 208.,
+            height: 38.,
+            radius: 18.,
+            offset: 0.,
+            open: false,
+            alpha: 1.,
+        };
+        let mut floating = None;
+        for top in [0, 10, 14] {
+            p.scene.view.top_radius = top;
+            p.scene.view.floating = false;
+            let layout = p.layout(shape);
+            assert!(layout.left >= f32::from(top));
+            assert!(
+                p.layout(Shape {
+                    width: 400.,
+                    ..shape
+                })
+                .width
+                    <= 420.
+            );
+            p.paint(shape, &eyes)?;
+            capture(&p, &format!("edge-{top}"));
+            let frame = pixels(&p);
+            let stride = p.surface.bounds.right as usize;
+            let left = (layout.left * p.scale) as usize;
+            let right = left + (shape.width * p.scale) as usize;
+            for x in [left - 5, right + 4] {
+                assert_eq!(frame[3 * stride + x] >> 24 > 128, top > 0);
+                assert_eq!(frame[36 * stride + x], 0);
+            }
+            p.scene.view.floating = true;
+            p.paint(shape, &eyes)?;
+            let frame = pixels(&p);
+            assert!(floating.get_or_insert_with(|| frame.clone()) == &frame);
+        }
+        Ok(())
+    }
     #[test]
     fn rendered_pixels_have_clear_corners_and_an_opaque_body() -> Result<()> {
         let eyes = Eyes::default();
@@ -1763,14 +1937,9 @@ mod tests {
                 ..crate::prefs::Options::default()
             },
         });
-        v.fit_tray(
-            &tray,
-            &mut view::TrayMenu {
-                expanded: shown,
-                first: 0,
-            },
-            750.,
-        );
+        v.fit_tray(&mut view::TrayMenu {
+            offset: if shown { 120 } else { 0 },
+        });
         v
     }
     #[test]
@@ -1821,18 +1990,69 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn received_link_has_open_and_copy() -> Result<()> {
+        use crate::localsend::receive::{Status, WebLink};
+        let status = Status::Link(WebLink::parse(b"https://example.org/archive?q=1").unwrap());
+        let mut p = Painter::new(192)?;
+        let options = crate::prefs::Options::default();
+        let mut v = fixture(None, false, None);
+        v.quick_actions(view::TimerPicker::Closed, false, &options, Some(&status));
+        let mut m = idle::Motion::default();
+        m.reduced = true;
+        m.set_open(true);
+        m.expanded = v.size(true, &options);
+        p.scene.update(v, &m, false);
+        let s = m.step(1.);
+        let areas = p.scene.view.regions(p.layout(s));
+        for action in [Action::OpenLink, Action::CopyLink, Action::StopReceiving] {
+            assert!(areas.iter().any(|r| r.action == action));
+        }
+        p.paint(s, &Eyes::default())?;
+        capture(&p, "link-received");
+        Ok(())
+    }
+    #[test]
+    fn file_and_power_notices_have_one_shell() -> Result<()> {
+        use view::Alert::*;
+        for dpi in [96, 120, 144, 192] {
+            let mut p = Painter::new(dpi)?;
+            for (kind, alert) in [
+                ("connected", Charger(true)),
+                ("disconnected", Charger(false)),
+                ("installer", Ready("Installer.exe".into())),
+            ] {
+                let v = fixture(Some(&alert), false, None);
+                assert!(v.card.is_none());
+                assert_eq!(v.lines.len(), 1);
+                assert_ne!(v.lines[0].label, "WinIsland");
+                let mut m = idle::Motion::default();
+                m.reduced = true;
+                m.compact = v.size(false, &Default::default());
+                p.scene.update(v, &m, false);
+                let s = m.step(0.);
+                assert_eq!(p.layout(s).height, s.height);
+                p.paint(s, &Eyes::default())?;
+                capture(&p, &format!("notice-{kind}-{dpi}"));
+            }
+        }
+        Ok(())
+    }
+    #[test]
     fn completed_files_and_press_feedback_at_each_scale() -> Result<()> {
         use crate::localsend::receive::Status;
         use crate::view::{Action, Alert, TimerPicker};
-        let name = std::path::PathBuf::from("Presentation notes.pdf");
+        let root = std::env::temp_dir().join(format!("wi-press-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let name = root.join("Presentation notes.pdf");
+        std::fs::write(&name, b"test").unwrap();
         let eyes = Eyes::default();
         for dpi in [96, 120, 144, 192] {
             let mut p = Painter::new(dpi)?;
             for width in [300, 380] {
                 for (kind, action) in [
-                    ("download", Action::KeepDownload),
-                    ("received", Action::KeepReceived),
-                    ("batch", Action::KeepReceived),
+                    ("download", Action::Open),
+                    ("received", Action::OpenReceived),
+                    ("batch", Action::ShowReceived),
                     ("sent", Action::DragCard),
                 ] {
                     let options = crate::prefs::Options {
@@ -1872,7 +2092,7 @@ mod tests {
                             count: paths.len(),
                             paths: paths.into(),
                         };
-                        v.quick_actions(TimerPicker::Closed, false, &options, Some(&status), &[]);
+                        v.quick_actions(TimerPicker::Closed, false, &options, Some(&status));
                     }
                     let mut m = idle::Motion::default();
                     m.reduced = true;
@@ -1928,9 +2148,109 @@ mod tests {
                 }
             }
         }
+        std::fs::remove_file(name).unwrap();
+        std::fs::remove_dir(root).unwrap();
         Ok(())
     }
 
+    #[test]
+    fn quick_folders_at_each_scale() -> Result<()> {
+        for dpi in [96, 120, 144, 192] {
+            let mut p = Painter::new(dpi)?;
+            for width in [300, 328, 350, 380] {
+                for (name, count, first) in [
+                    ("empty", 0, 0),
+                    ("pinned", 3, 0),
+                    ("overflow", 5, 1),
+                    ("end", 5, 99),
+                    ("disabled", 3, 0),
+                ] {
+                    let mut options = crate::prefs::Options {
+                        width,
+                        ..Default::default()
+                    };
+                    options.features.quick_folders = name != "disabled";
+                    for path in [
+                        r"D:\Projects",
+                        r"C:\Downloads",
+                        r"C:\Pictures",
+                        r"D:\Long folder name for testing",
+                        r"E:\",
+                    ]
+                    .iter()
+                    .take(count)
+                    {
+                        options.pin_folder(path.into());
+                    }
+                    let mut v = fixture(None, false, None);
+                    v.quick_folders = options.features.quick_folders;
+                    if v.quick_folders {
+                        v.folders = Some(view::FolderStrip::new(&options, first));
+                    }
+                    let mut m = idle::Motion::default();
+                    m.reduced = true;
+                    m.set_open(true);
+                    m.expanded = v.size(true, &options);
+                    p.scene.update(v, &m, false);
+                    let mut s = m.step(0.);
+                    for _ in 0..20 {
+                        s = m.step(1. / 60.);
+                        p.scene.step(1. / 60., &m);
+                    }
+                    let layout = p.layout(s);
+                    p.paint(s, &Eyes::default())?;
+                    capture(&p, &format!("folders-{name}-{width}-{dpi}"));
+                    let controls = p.scene.view.regions(layout);
+                    if name == "disabled" {
+                        assert_eq!(layout.height, s.height);
+                        assert_eq!(
+                            controls.iter().map(|r| r.action).collect::<Vec<_>>(),
+                            [Action::Receive, Action::Timer, Action::Settings]
+                        );
+                        continue;
+                    }
+                    assert_eq!(layout.height, s.height + view::FOLDER_SPACE);
+                    assert_eq!(controls[2].action, Action::Folders);
+                    let plus = controls.last().unwrap();
+                    assert_eq!(plus.action, Action::AddFolder);
+                    assert_eq!(plus.x + plus.w + 12., layout.left + s.width);
+                    assert_eq!(plus.w, plus.h);
+                    let stride = p.surface.bounds.right as usize;
+                    let data = pixels(&p);
+                    for r in &controls[4..] {
+                        assert!(r.y > s.height && r.y + r.h <= layout.height);
+                        let center = (r.x + r.w / 2., r.y + r.h / 2.);
+                        assert_eq!(
+                            view::hit(&controls, center.0, center.1, s.height)
+                                .unwrap()
+                                .1,
+                            r.action
+                        );
+                        let x = (r.x * p.scale) as usize;
+                        let right = ((r.x + r.w) * p.scale) as usize;
+                        assert!(
+                            ((r.y * p.scale) as usize..((r.y + r.h) * p.scale) as usize).any(|y| {
+                                data[y * stride + x..y * stride + right]
+                                    .iter()
+                                    .any(|px| px & 255 > 100)
+                            }),
+                            "{:?}",
+                            r.action
+                        );
+                    }
+                    if name == "end" {
+                        assert!(controls.iter().any(|r| r.action == Action::OpenFolder(4)));
+                        assert!(
+                            !controls
+                                .iter()
+                                .any(|r| r.action == Action::ScrollFolders(1))
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn quick_actions_fit_and_draw_at_each_scale() -> Result<()> {
         let eyes = Eyes::default();
@@ -1948,7 +2268,7 @@ mod tests {
                     ),
                 ] {
                     let mut v = fixture(None, false, None);
-                    v.quick_actions(picker, false, &crate::prefs::Options::default(), None, &[]);
+                    v.quick_actions(picker, false, &crate::prefs::Options::default(), None);
                     let mut m = idle::Motion::default();
                     m.reduced = true;
                     m.set_open(true);
@@ -1973,13 +2293,13 @@ mod tests {
                     let regions = p.scene.view.regions(layout);
                     capture(&p, &format!("{name}-{width}-{dpi}"));
                     if name == "custom" {
-                        let first = regions[3];
-                        let last = regions[7];
+                        let first = regions[4];
+                        let last = regions[8];
                         assert!(
                             (first.x + last.x + last.w - 2. * layout.left - s.width).abs() < 0.1
                         );
                     }
-                    assert_eq!(regions.len(), 8);
+                    assert_eq!(regions.len(), 9);
                     for (i, r) in regions.iter().enumerate() {
                         assert!(r.x >= layout.left && r.x + r.w <= layout.left + s.width);
                         assert!(r.y >= 0. && r.y + r.h <= s.height);
@@ -2080,108 +2400,29 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn opening_and_closing_tray_keeps_header_still() -> Result<()> {
-        use std::io::Write;
-        let mut out = std::env::var_os("WINISLAND_TRAY_MOTION")
-            .map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
-        let info = Eyes::default();
+    fn tray_scrolling_keeps_the_header_still() -> Result<()> {
         let mut p = Painter::new(120)?;
         let mut m = idle::Motion::default();
         m.set_open(true);
-        m.hover = true;
+        m.reduced = true;
         let mut header = None;
-        for (n, expanded, steps) in [
-            (2, false, 144),
-            (2, true, 72),
-            (2, false, 52),
-            (6, false, 30),
-            (6, true, 96),
-            (6, false, 66),
-        ] {
-            let v = tray_fixture(n, expanded, false);
+        let mut initial = None;
+        for offset in [0, 30, 120, 240, 0] {
+            let mut v = tray_fixture(6, false, false);
+            v.fit_tray(&mut view::TrayMenu { offset });
             m.expanded = v.size(true, &Default::default());
-            m.resize_list();
-            m.wake();
-            p.scene.update(v, &m, true);
-            for i in 0..steps {
-                let s = m.step(1. / 60.);
-                p.scene.step(1. / 60., &m);
-                if steps == 144 && i < 108 {
-                    continue;
-                }
-                assert_eq!(s.width, 338.);
-                assert!((107.9..=298.1).contains(&s.height));
-                p.paint(s, &info)?;
-                let data = pixels(&p);
-                let stride = p.surface.bounds.right as usize;
-                let top = &data[..stride * 70];
-                assert_eq!(header.get_or_insert_with(|| top.to_vec()).as_slice(), top);
-                if let Some(out) = &mut out {
-                    let width = (p.layout(s).width * p.scale).round() as usize;
-                    let height = (s.height * p.scale).round() as usize;
-                    let mut bytes = vec![0; 448 * 376 * 4];
-                    for (y, row) in data.chunks_exact(stride).take(height).enumerate() {
-                        for (x, pixel) in row[..width].iter().enumerate() {
-                            let start = (y * 448 + x) * 4;
-                            bytes[start..start + 4].copy_from_slice(&pixel.to_le_bytes());
-                        }
-                    }
-                    out.write_all(&bytes).unwrap();
-                }
-            }
-            assert_eq!(m.step(0.).height, m.expanded.1 as f32 + 2.);
+            p.scene.update(v, &m, false);
+            let shape = m.step(1.);
+            p.paint(shape, &Eyes::default())?;
+            let data = pixels(&p);
+            let top = &data[..p.surface.bounds.right as usize * 70];
+            assert_eq!(header.get_or_insert_with(|| top.to_vec()).as_slice(), top);
+            assert_eq!(
+                initial.get_or_insert_with(|| data.to_vec()).as_slice() == data,
+                offset == 0
+            );
         }
         Ok(())
-    }
-    #[test]
-    fn tray_reverses_without_replaying_the_header_or_shrinking_on_press() {
-        let mut m = idle::Motion::default();
-        let mut scene = Scene::default();
-        m.set_open(true);
-        m.hover = true;
-        let set = |m: &mut idle::Motion, scene: &mut Scene, open| {
-            let v = tray_fixture(6, open, false);
-            m.expanded = v.size(true, &Default::default());
-            m.resize_list();
-            m.wake();
-            scene.update(v, m, true);
-        };
-        set(&mut m, &mut scene, false);
-        for _ in 0..120 {
-            m.step(1. / 60.);
-            scene.step(1. / 60., &m);
-        }
-        set(&mut m, &mut scene, true);
-        for _ in 0..5 {
-            m.step(1. / 60.);
-            scene.step(1. / 60., &m);
-            assert_eq!(scene.alpha(), 1.);
-        }
-        let mid = m.step(0.);
-        assert!(mid.height > 108. && mid.height < 298.);
-        let angle = scene.disclosure();
-        assert!(angle > 0. && angle < 1.);
-        set(&mut m, &mut scene, false);
-        assert_eq!(mid, m.step(0.));
-        assert_eq!(scene.disclosure(), angle);
-        for _ in 0..120 {
-            m.step(1. / 60.);
-            scene.step(1. / 60., &m);
-        }
-        assert_eq!(m.step(0.).height, 108.);
-        set(&mut m, &mut scene, true);
-        for _ in 0..120 {
-            m.step(1. / 60.);
-            scene.step(1. / 60., &m);
-        }
-        let resting = m.step(0.);
-        assert_eq!(resting.height, 298.);
-        m.gesture.begin_control(290.);
-        m.wake();
-        for _ in 0..60 {
-            assert_eq!(m.step(1. / 60.), resting);
-        }
-        assert!(!m.animating && !scene.animating);
     }
     #[test]
     fn saved_phone_button_renders_during_drop_without_network_reply() -> Result<()> {
@@ -2263,37 +2504,44 @@ mod tests {
 
     #[test]
     fn split_drop_cards_render_cleanly() -> Result<()> {
-        let mut p = Painter::new(120)?;
-        let options = crate::prefs::Options::default();
-        let eyes = Eyes::default();
-        for zone in [
-            crate::transfer::DropZone::Tray,
-            crate::transfer::DropZone::Send,
-        ] {
-            let v = View::build(view::Content {
-                audio: &crate::audio::Snapshot::default(),
-                timer: "",
-                paused: false,
-                tray: &[],
-                send_queue: &[],
-                share: None,
-                alert: None,
-                drag: zone,
-                open: false,
-                focus: None,
-                options: &options,
-            });
-            let (w, h) = v.size(false, &Default::default());
-            p.scene.update(v, &idle::Motion::default(), false);
-            let s = Shape {
-                width: w as f32,
-                height: h as f32,
-                radius: 24.,
-                alpha: 1.,
-                offset: 0.,
-                open: false,
-            };
-            p.paint(s, &eyes)?;
+        for dpi in [96, 120, 144, 192] {
+            let mut p = Painter::new(dpi)?;
+            let items = ["Plan.pdf", "Forest.jpg", "Draft.txt", "Videos"]
+                .map(|n| crate::transfer::Item::File(n.into()));
+            for count in [0, 2, 4] {
+                let options = crate::prefs::Options::default();
+                let eyes = Eyes::default();
+                for zone in [
+                    crate::transfer::DropZone::Tray,
+                    crate::transfer::DropZone::Send,
+                ] {
+                    let v = View::build(view::Content {
+                        audio: &crate::audio::Snapshot::default(),
+                        timer: "",
+                        paused: false,
+                        tray: &items[..count],
+                        send_queue: &[],
+                        share: None,
+                        alert: None,
+                        drag: zone,
+                        open: false,
+                        focus: None,
+                        options: &options,
+                    });
+                    let (w, h) = v.size(false, &Default::default());
+                    p.scene.update(v, &idle::Motion::default(), false);
+                    let s = Shape {
+                        width: w as f32,
+                        height: h as f32,
+                        radius: 24.,
+                        alpha: 1.,
+                        offset: 0.,
+                        open: false,
+                    };
+                    p.paint(s, &eyes)?;
+                    capture(&p, &format!("drop-{zone:?}-{count}-{dpi}"));
+                }
+            }
         }
         Ok(())
     }

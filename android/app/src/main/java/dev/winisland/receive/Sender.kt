@@ -14,7 +14,46 @@ import javax.net.ssl.*
 
 internal const val SHARE_PORT = 53319
 internal class ShareProblem(message: String) : IOException(message)
-internal data class SharedFile(val name: String, val size: Long, val open: () -> InputStream)
+internal data class SharedFile(val name: String, val size: Long,
+    val fileType: String = "application/octet-stream", val open: () -> InputStream)
+
+internal fun sharedText(text: String): SharedFile {
+    val candidate = text.trim()
+    val link = candidate.length <= 8192 && runCatching {
+        val uri = URI(candidate)
+        (uri.scheme.equals("https",true) || uri.scheme.equals("http",true)) &&
+            !uri.host.isNullOrBlank() && uri.userInfo == null && uri.port <= 65535 &&
+            candidate.toByteArray().size <= 8192
+    }.getOrDefault(false)
+    val data = (if (link) candidate else text).toByteArray()
+    return SharedFile(if (link) "Shared link.txt" else "Shared text.txt", data.size.toLong(),
+        if (link) "text/uri-list" else "text/plain") { data.inputStream() }
+}
+
+// Providers can omit both OpenableColumns.SIZE and the descriptor length.
+// Reuse bytes read while counting, with a single budget for the whole selection.
+internal class SharedFileCache(private var remaining: Int = 4 * 1024 * 1024) {
+    private val buffer by lazy { ByteArray(64 * 1024) }
+
+    fun measure(name: String, stream: InputStream? = null, open: () -> InputStream): SharedFile {
+        var cached: ByteArrayOutputStream? = ByteArrayOutputStream()
+        var size = 0L
+        (stream ?: open()).use { input ->
+            while (true) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
+                val count = input.read(buffer)
+                if (count < 0) break
+                if (count == 0) throw IOException("Cannot read file")
+                size += count
+                if (size > (1L shl 42)) throw ShareProblem("This file is too large.")
+                if (size > remaining) cached = null else cached?.write(buffer, 0, count)
+            }
+        }
+        val bytes = cached?.toByteArray() ?: return SharedFile(name, size, open = open)
+        remaining -= bytes.size
+        return SharedFile(name, size) { bytes.inputStream() }
+    }
+}
 
 internal fun windowsName(source: String, index: Int): String {
     val safe = source.map { c ->
@@ -38,7 +77,7 @@ internal fun shareOffer(phone: String, files: List<SharedFile>): ByteArray {
         require(file.size in 0..(1L shl 42))
         val id = index.toString()
         metadata.put(id, JSONObject().put("id", id).put("fileName",windowsName(file.name,index+1))
-            .put("size",file.size).put("fileType","application/octet-stream"))
+            .put("size",file.size).put("fileType",file.fileType))
     }
     val info = JSONObject().put("alias","Island " + phone.take(6)).put("fingerprint",phone)
     return JSONObject().put("info",info).put("files",metadata).toString().toByteArray()

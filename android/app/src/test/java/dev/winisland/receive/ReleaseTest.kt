@@ -11,6 +11,29 @@ class ReleaseTest {
         "assets":[{"name":"WinIsland-Setup.exe","state":"uploaded"},
         {"name":"WinIsland-Receiver.apk","state":"uploaded","size":3,"digest":"$digest"}]}"""
 
+    @Test fun automaticChecksRespectOptOutFreshnessRetryAndClockChanges() {
+        val hour = 3_600_000L
+        val now = 48 * hour
+        assertFalse(updateDue(false, now, 0, 0))
+        assertTrue(updateDue(true, now, 0, 0))
+        assertFalse(updateDue(true, now, now - 6 * hour + 1, 0))
+        assertTrue(updateDue(true, now, now - 6 * hour, 0))
+        assertFalse(updateDue(true, now, 0, now - 60_000L))
+        assertTrue(updateDue(true, now, 0, now - 15 * 60_000L))
+        assertTrue(updateDue(true, now, now + hour, now + hour))
+    }
+
+    @Test fun promptOnlyOncePerOpeningAndOnlyWhenReady() {
+        val tag = "v0.10.1"
+        assertTrue(shouldPromptForUpdate(tag, true, null, true, false))
+        assertTrue(shouldPromptForUpdate(tag, true, "v0.10.0", true, false))
+        assertFalse(shouldPromptForUpdate(tag, true, tag, true, false))
+        assertFalse(shouldPromptForUpdate(tag, false, null, true, false))
+        assertFalse(shouldPromptForUpdate(null, true, null, true, false))
+        assertFalse(shouldPromptForUpdate(tag, true, null, false, false))
+        assertFalse(shouldPromptForUpdate(tag, true, null, true, true))
+    }
+
     @Test fun stableVersionsOnly() {
         val update = Release.newer(sample, 9999)!!
         assertEquals(10001L, update.code)

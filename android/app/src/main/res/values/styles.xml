@@ -1,6 +1,6 @@
 <resources>
     <string name="resume_on_boot">Resume after restart</string>
-    <string name="automatic_updates">Check daily for updates</string>
+    <string name="automatic_updates">Check automatically for updates</string>
     <style name="Island" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">#0B0D10</item>
         <item name="android:colorAccent">#95E9D0</item>

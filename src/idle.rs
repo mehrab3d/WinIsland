@@ -256,7 +256,7 @@ pub struct Motion {
     pub gesture: Gesture,
     pub hover: bool,
     returning: bool,
-    resizing_list: bool,
+    resizing_tray: bool,
     pub open: bool,
     pub preset: SpringPreset,
     pub reduced: bool,
@@ -280,7 +280,7 @@ impl Default for Motion {
             gesture: Gesture::default(),
             hover: false,
             returning: false,
-            resizing_list: false,
+            resizing_tray: false,
             open: false,
             preset: SpringPreset::Default,
             reduced: false,
@@ -313,13 +313,13 @@ impl Motion {
         self.settled = false;
         self.animating = true;
     }
-    pub fn resize_list(&mut self) {
-        self.resizing_list = true;
+    pub fn resize_tray(&mut self) {
+        self.resizing_tray = true;
     }
     pub fn set_open(&mut self, open: bool) {
         if open != self.open {
             self.open = open;
-            self.resizing_list = false;
+            self.resizing_tray = false;
             self.returning = !open;
             self.wake();
             self.elapsed = 0.0;
@@ -360,9 +360,8 @@ impl Motion {
             let crit = 2.0 * k.sqrt() * 0.94;
             let ca = if self.open { c } else { c.max(crit) };
             let a = self.width.step(w, k * 1.18, ca * 1.04, dt);
-            // A long list needs a controlled stop so folding it cannot
-            // overshoot into the header. Keep normal open/close physics.
-            let damping = if self.resizing_list { ca.max(crit) } else { ca };
+            // Stop cleanly when adding or removing the tray below active controls.
+            let damping = if self.resizing_tray { ca.max(crit) } else { ca };
             let b = self.height.step(h, k * 0.9, damping * 0.96, dt);
             let d = self.radius.step(r, k, crit, dt);
             let e = self
@@ -381,7 +380,7 @@ impl Motion {
             self.settled = a && b && d && e && f;
         }
         if self.settled {
-            self.resizing_list = false;
+            self.resizing_tray = false;
         }
         self.elapsed += dt;
         // Only hide the status during the large part of the movement. The
@@ -641,7 +640,8 @@ mod tests {
     #[test]
     fn drop_reveal_stays_on_the_bezel_at_every_frame() {
         for reduced in [false, true] {
-            for target in [(392., 112.), (330., 64.)] {
+            let height = f64::from(crate::view::TRAY_HEIGHT);
+            for target in [(390., height), (330., height)] {
                 let mut motion = Motion {
                     custom: Some((290., 25.)),
                     reduced,

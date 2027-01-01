@@ -16,9 +16,9 @@ use windows::{
 };
 
 pub const READY: u32 = WM_APP + 57;
-const SIDE: i32 = 64;
-pub(super) const PREVIEW_SIZE: f32 = 28.;
-const ICON_SIZE: f32 = 20.;
+const SIDE: i32 = 96;
+const PREVIEW_SIZE: f32 = 48.;
+const ICON_SIZE: f32 = 40.;
 
 struct Pixels {
     size: D2D_SIZE_U,
@@ -234,11 +234,13 @@ impl Painter {
         &self,
         index: usize,
         name: &str,
-        left: f32,
+        cx: f32,
         y: f32,
+        cell: f32,
         alpha: f32,
     ) -> Result<()> {
-        let cx = left + PREVIEW_SIZE / 2.;
+        // Keep the right edge clear of the remove disk, even with four columns.
+        let max_half_width = (cell * 0.5 - 18.).max(0.);
         if let Some(Some(bitmap)) = self.previews.rows.get(index) {
             unsafe {
                 let size = bitmap.GetSize();
@@ -247,7 +249,7 @@ impl Painter {
                 } else {
                     ICON_SIZE
                 } / 2.;
-                let scale = half / size.width.max(size.height);
+                let scale = (half.min(max_half_width) / size.width).min(half / size.height);
                 let (rx, ry) = (size.width * scale, size.height * scale);
                 self.target.DrawBitmap(
                     bitmap,
@@ -266,7 +268,7 @@ impl Painter {
                 .unwrap_or_else(|| "···".into());
             let tint = if ext == "PDF" { 0xff8983 } else { 0xb8c8db };
             self.color(tint, 0.18 * alpha);
-            let half = ICON_SIZE / 2.;
+            let half = (ICON_SIZE / 2.).min(max_half_width);
             let tile = rect(cx - half, y - half, cx + half, y + half);
             unsafe {
                 self.target
@@ -344,9 +346,14 @@ mod tests {
         let mut m = idle::Motion::default();
         m.reduced = true;
         m.set_open(true);
-        for expanded in [false, true] {
+        for (wifi_transfer, offset, name) in [
+            (true, 0, "previews-false"),
+            (true, 240, "previews-true"),
+            (false, 0, "four-columns"),
+        ] {
             let o = crate::prefs::Options {
                 width: 300,
+                wifi_transfer,
                 ..Default::default()
             };
             let mut v = view::View::build(view::Content {
@@ -362,20 +369,137 @@ mod tests {
                 focus: None,
                 options: &o,
             });
-            v.fit_tray(&items, &mut view::TrayMenu { expanded, first: 0 }, 750.);
+            v.fit_tray(&mut view::TrayMenu { offset });
             m.expanded = v.size(true, &o);
             p.scene.update(v, &m, false);
             let s = m.step(1.);
             p.paint(s, &Eyes::default())?;
-            capture(&p, &format!("previews-{expanded}"));
-            let frame = pixels(&p);
+            capture(&p, name);
+            let panel = p.scene.view.panel(p.layout(s));
+            let stride = p.surface.bounds.right as usize;
+            let mut sunset = 0;
+            for (index, pixel) in pixels(&p).iter().enumerate() {
+                let [b, g, r, _] = pixel.to_le_bytes();
+                if r > 220 && (96..135).contains(&g) && (106..210).contains(&b) {
+                    let x = (index % stride) as f32 / p.scale;
+                    if x >= panel.start && x < panel.start + 6. + panel.cell {
+                        // The first thumbnail must stop before its remove disk.
+                        assert!(offset != 0 || x < panel.remove(0).x + 3.);
+                        sunset += 1;
+                    }
+                }
+            }
+            assert_eq!(sunset > 150, offset == 0);
+        }
+        if std::env::var_os("WINISLAND_TRAY_REPLAY").is_some() {
+            let options = crate::prefs::Options::default();
+            let audio = crate::audio::Snapshot {
+                track: Some(crate::audio::Track {
+                    title: "Midnight Drive".into(),
+                    artist: "Studio session".into(),
+                    toggle: true,
+                    playing: true,
+                    seek: true,
+                    position: 127,
+                    length: 380,
+                    ..Default::default()
+                }),
+                output: "Speakers".into(),
+                ..Default::default()
+            };
+            let mut v = view::View::build(view::Content {
+                audio: &audio,
+                timer: "",
+                paused: false,
+                tray: &items,
+                send_queue: &[],
+                share: None,
+                alert: None,
+                drag: Default::default(),
+                open: true,
+                focus: None,
+                options: &options,
+            });
+            m.expanded = v.size(true, &options);
+            let shape = m.step(1.);
+            p.ensure_height(shape.height)?;
+            for i in 0..=60 {
+                v.fit_tray(&mut view::TrayMenu { offset: i * 4 });
+                p.scene.update(v.clone(), &m, false);
+                p.paint(shape, &Eyes::default())?;
+                capture(&p, &format!("reopen-{i:02}"));
+            }
+        }
+        for wifi_transfer in [true, false] {
+            let options = crate::prefs::Options {
+                wifi_transfer,
+                ..Default::default()
+            };
+            let v = view::View::build(view::Content {
+                audio: &Default::default(),
+                timer: "",
+                paused: false,
+                tray: &items[..3],
+                send_queue: &[],
+                share: None,
+                alert: None,
+                drag: crate::transfer::DropZone::Tray,
+                open: false,
+                focus: None,
+                options: &options,
+            });
+            m.set_open(false);
+            m.compact = v.size(false, &options);
+            p.scene.update(v, &m, false);
+            p.paint(m.step(1.), &Eyes::default())?;
+            capture(&p, &format!("drop-icons-{wifi_transfer}"));
             assert!(
-                frame
+                pixels(&p)
                     .iter()
                     .filter(|px| **px & 0xff0000 > 0xe00000 && **px & 0xff < 200)
                     .count()
                     > 150
             );
+        }
+        if std::env::var_os("WINISLAND_DROP_REPLAY").is_some() {
+            let options = crate::prefs::Options::default();
+            let mut motion = idle::Motion::default();
+            let eyes = Eyes::default();
+            for i in 0..180 {
+                let drag = match i {
+                    18..=72 | 101..=116 | 134..=155 => crate::transfer::DropZone::Tray,
+                    117..=133 => crate::transfer::DropZone::Send,
+                    _ => crate::transfer::DropZone::None,
+                };
+                let count = match i {
+                    0..=56 => 0,
+                    57..=139 => 1,
+                    _ => 2,
+                };
+                let v = view::View::build(view::Content {
+                    audio: &Default::default(),
+                    timer: "",
+                    paused: false,
+                    tray: &items[..count],
+                    send_queue: &[],
+                    share: None,
+                    alert: None,
+                    drag,
+                    open: false,
+                    focus: None,
+                    options: &options,
+                });
+                let target = v.size(false, &options);
+                if motion.compact != target {
+                    motion.compact = target;
+                    motion.wake();
+                }
+                p.scene.update(v, &motion, i > 0);
+                let s = motion.step(1. / 60.);
+                p.scene.step(1. / 60., &motion);
+                p.paint(s, &eyes)?;
+                capture(&p, &format!("drop-motion-{i:03}"));
+            }
         }
         items.swap(0, 2);
         p.sync_previews(window, &items);

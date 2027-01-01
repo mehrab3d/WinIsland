@@ -13,6 +13,10 @@ pub enum Action {
     Settings,
     Receive,
     Timer,
+    Folders,
+    OpenFolder(usize),
+    AddFolder,
+    ScrollFolders(i32),
     StartTimer(u16),
     CustomTimer,
     EditMinutes,
@@ -23,7 +27,10 @@ pub enum Action {
     DeclineFiles,
     StopReceiving,
     ShowReceived,
+    OpenLink,
+    CopyLink,
     Dismiss,
+    OpenPlayer,
     Toggle,
     Next,
     Previous,
@@ -34,14 +41,14 @@ pub enum Action {
     Mute,
     File(usize),
     Remove(usize),
-    ToggleTray,
+    DragTray,
+    StageTray,
     Reveal,
     Open,
     Review,
     DragCard,
     DragReceived,
-    KeepDownload,
-    KeepReceived,
+    OpenReceived,
     Sound,
     PhoneSettings,
     SendToFavorite,
@@ -50,8 +57,17 @@ pub enum Action {
     ClearSend,
 }
 impl Action {
+    pub fn is_folder_item(self) -> bool {
+        matches!(
+            self,
+            Self::OpenFolder(_) | Self::AddFolder | Self::ScrollFolders(_)
+        )
+    }
     pub fn is_tray(self) -> bool {
-        matches!(self, Self::ToggleTray | Self::Remove(_) | Self::File(_))
+        matches!(
+            self,
+            Self::DragTray | Self::StageTray | Self::Remove(_) | Self::File(_)
+        )
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,6 +183,7 @@ impl Alert {
 enum Row {
     #[default]
     Label,
+    Notice(u16, u16),
     Song {
         title_bytes: usize,
         countdown: bool,
@@ -223,6 +240,12 @@ impl Line {
     pub fn song(&self) -> bool {
         matches!(self.row, Row::Song { .. })
     }
+    pub fn reveal(&self, width: f32) -> f32 {
+        match self.row {
+            Row::Notice(w, _) => ((width - f32::from(w) + 64.) / 48.).clamp(0., 1.),
+            _ => 1.,
+        }
+    }
     pub fn receiving(&self) -> bool {
         self.row == Row::Receive
     }
@@ -237,83 +260,137 @@ impl Line {
         self.buttons.push((title.into(), action));
     }
 }
-pub const ITEM_HEIGHT: f32 = 38.;
+pub const TRAY_HEIGHT: f32 = 132.;
 pub const ROW_HEIGHT: f32 = 46.;
 pub const HEADER_HEIGHT: f32 = 60.;
 
-/// Only scroll on displays where the entire list would exceed the work area.
+// Use wheel units so a precision touchpad can pan a fraction of a tile.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrayMenu {
-    pub expanded: bool,
-    pub first: usize,
+    pub offset: i32,
 }
 impl TrayMenu {
-    pub fn toggle(&mut self) {
-        self.expanded = !self.expanded;
+    pub fn files(tray: &[Item]) -> Vec<Item> {
+        tray.iter()
+            .filter(|i| i.file_path().is_some())
+            .cloned()
+            .collect()
     }
-    // A folded row represents every file, including temporary browser images.
-    // Plain text and raw clipboard data have their own, single-item OLE formats.
-    fn batch(&self, tray: &[Item]) -> Option<(usize, usize)> {
-        if self.expanded {
-            return None;
-        }
-        let mut files = tray
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.file_path().is_some());
-        let (first, _) = files.next()?;
-        let count = 1 + files.count();
-        (count > 1).then_some((first, count))
-    }
-    pub fn drag_items(&self, tray: &[Item], index: usize) -> Vec<Item> {
-        if self.batch(tray).is_some_and(|(first, _)| index == first) {
-            tray.iter()
-                .filter(|item| item.file_path().is_some())
-                .cloned()
-                .collect()
-        } else {
-            tray.get(index).cloned().into_iter().collect()
-        }
-    }
-    pub fn scroll(&mut self, steps: i32, list: &TrayList) -> bool {
-        let old = self.first;
-        self.first = self
-            .first
-            .saturating_add_signed(-(steps as isize))
-            .min(list.max_first());
-        old != self.first
+    pub fn scroll(&mut self, delta: i32, view: &View) -> bool {
+        let old = self.offset;
+        self.offset = self
+            .offset
+            .saturating_add(delta)
+            .clamp(0, view.max_offset());
+        old != self.offset
     }
     pub fn remove(&mut self, tray: &mut Vec<Item>, index: usize) {
         if index < tray.len() {
             tray.remove(index);
-            if tray.len() < 2 {
-                *self = Self::default();
-            }
         }
     }
 }
-#[derive(Default, Clone, PartialEq)]
-pub struct TrayList {
-    pub menu: TrayMenu,
-    pub total: usize,
-    pub rows: Vec<Line>,
+
+pub struct TrayLayout {
+    pub y: f32,
+    pub bottom: f32,
+    pub divider: f32,
+    pub start: f32,
+    pub end: f32,
+    pub cell: f32,
+    pub offset: f32,
 }
-impl TrayList {
-    pub fn max_first(&self) -> usize {
-        self.total.saturating_sub(self.rows.len() + 1)
+impl TrayLayout {
+    pub fn tile(&self, i: usize) -> f32 {
+        self.start + 6. + (i as f32 - self.offset) * self.cell
     }
-    pub fn height(&self) -> f32 {
-        self.rows.len() as f32 * ITEM_HEIGHT
+    pub fn remove(&self, i: usize) -> Region {
+        Region {
+            action: Action::Remove(i),
+            x: self.tile(i) + self.cell - 20.,
+            y: self.y + 42.,
+            w: 20.,
+            h: 20.,
+        }
+    }
+}
+
+pub const FOLDER_HEIGHT: f32 = 60.;
+pub const FOLDER_SPACE: f32 = FOLDER_HEIGHT + 6.;
+
+#[derive(Clone, PartialEq)]
+pub struct FolderStrip {
+    pub first: usize,
+    pub labels: Vec<String>,
+    pub max_first: usize,
+}
+impl FolderStrip {
+    pub fn new(options: &Options, first: usize) -> Self {
+        let paths = &options.pinned_folders;
+        let capacity = if options.width >= 340 { 3 } else { 2 };
+        let max_first = paths.len().saturating_sub(capacity);
+        let first = first.min(max_first);
+        let labels = paths
+            .iter()
+            .skip(first)
+            .take(capacity)
+            .map(|path| {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                short(&name.to_string_lossy(), 64)
+            })
+            .collect();
+        Self {
+            first,
+            labels,
+            max_first,
+        }
+    }
+    pub fn regions(&self, panel: crate::transition::Panel) -> Vec<Region> {
+        let mut controls = Vec::with_capacity(6);
+        let cy = panel.y + panel.h / 2.;
+        let mut push = |action, x, w, h| {
+            controls.push(Region {
+                action,
+                x,
+                y: cy - h / 2.,
+                w,
+                h,
+            })
+        };
+        let add = panel.x + panel.w - 48.;
+        let arrow = if self.max_first > 0 { 25. } else { 0. };
+        let left = panel.x + 9.;
+        let right = add - 5.;
+        if self.first > 0 {
+            push(Action::ScrollFolders(-1), left, arrow, 36.);
+        }
+        let width = (right - left - 2. * arrow) / self.labels.len().max(1) as f32;
+        for i in 0..self.labels.len() {
+            push(
+                Action::OpenFolder(self.first + i),
+                left + arrow + i as f32 * width,
+                width,
+                46.,
+            );
+        }
+        if self.first < self.max_first {
+            push(Action::ScrollFolders(1), right - arrow, arrow, 36.);
+        }
+        push(Action::AddFolder, add, 36., 36.);
+        controls
     }
 }
 
 #[derive(Default, Clone, PartialEq)]
 pub struct View {
+    pub quick_folders: bool,
+    pub folders: Option<FolderStrip>,
     pub accent: u32,
     pub idle_display: IdleDisplay,
     pub status: crate::idle::Status,
     pub lines: Vec<Line>,
-    pub list: TrayList,
+    pub tray_menu: TrayMenu,
+    pub batch: bool,
     pub bubble: Option<Line>,
     pub card: Option<(u16, u16, Line)>,
     pub level: Option<(Indicator, u8)>,
@@ -322,9 +399,12 @@ pub struct View {
     pub drop_target: bool,
     pub drop_zone: DropZone,
     pub split_drop: bool,
+    pub drop_items: Vec<String>,
+    pub drop_count: usize,
     pub equalizer: Option<bool>,
     pub focus: Option<usize>,
     pub floating: bool,
+    pub top_radius: u8,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Region {
@@ -337,6 +417,12 @@ pub struct Region {
 // Prefer the exact control. Fill small gaps with the nearest safe target
 // without extending destructive actions, approval or file opening.
 pub fn hit(areas: &[Region], x: f32, y: f32, height: f32) -> Option<(usize, Action)> {
+    // The small remove disk sits inside the file tile.
+    if let Some((i, r)) = areas.iter().enumerate().find(|(_, r)| {
+        matches!(r.action, Action::Remove(_)) && r.has(x, y) && r.y + r.h <= height + 2.
+    }) {
+        return Some((i, r.action));
+    }
     let mut best = None;
     let mut nearest = 25.01;
     for (i, r) in areas.iter().enumerate() {
@@ -355,6 +441,12 @@ pub fn hit(areas: &[Region], x: f32, y: f32, height: f32) -> Option<(usize, Acti
                 Action::AcceptFiles
                 | Action::DeclineFiles
                 | Action::Open
+                | Action::StageTray
+                | Action::OpenPlayer
+                | Action::OpenReceived
+                | Action::OpenLink
+                | Action::CopyLink
+                | Action::OpenFolder(_)
                 | Action::Remove(_)
                 | Action::Cancel
                 | Action::StopReceiving
@@ -367,21 +459,6 @@ pub fn hit(areas: &[Region], x: f32, y: f32, height: f32) -> Option<(usize, Acti
         }
     }
     best
-}
-
-pub fn can_keep(o: &Options, tray: &[Item], paths: &[PathBuf]) -> bool {
-    if !o.features.tray || !o.files {
-        return false;
-    }
-    let additional = paths
-        .iter()
-        .filter(|path| {
-            !tray
-                .iter()
-                .any(|item| item.file_path() == Some(path.as_path()))
-        })
-        .count();
-    additional > 0 && additional <= o.limit.saturating_sub(tray.len())
 }
 
 impl Region {
@@ -452,9 +529,11 @@ impl View {
         let mut v = Self {
             accent,
             idle_display: o.idle_display,
+            quick_folders: o.features.quick_folders,
             focus,
             transient: alert.is_some() || drag != DropZone::None,
             // Keep the drop surface attached to the bezel during the drag.
+            top_radius: o.top_radius,
             floating: o.floating && !(o.edge_only && drag != DropZone::None),
             ..Self::default()
         };
@@ -462,12 +541,8 @@ impl View {
             v.drop_target = true;
             v.drop_zone = drag;
             v.split_drop = o.wifi_transfer;
-            if v.split_drop {
-                v.lines.push(Line::new("", accent));
-            } else {
-                v.lines
-                    .push(Line::new("＋   Drop to hold in File tray", accent));
-            }
+            v.set_tray(tray);
+            v.lines.push(Line::new("", accent));
             return v;
         }
         if let Some(a) = alert {
@@ -530,9 +605,6 @@ impl View {
                     };
                     line.sub = "Drag to copy".into();
                     line.primary = DragCard;
-                    if can_keep(o, tray, std::slice::from_ref(p)) {
-                        line.add("Keep", KeepDownload);
-                    }
                     if o.open_file && crate::transfer::allowed(p) {
                         line.add("Open", Open);
                     }
@@ -588,6 +660,14 @@ impl View {
                 Alert::PhoneNeeded | Alert::ShareError(_) => (368, 68),
                 _ => (282, 58),
             };
+            if matches!(
+                a,
+                Alert::Charger(_) | Alert::Ready(_) | Alert::ShareDone(..)
+            ) {
+                line.row = Row::Notice(w, h);
+                v.lines.push(line);
+                return v;
+            }
             v.card = Some((w, h, line));
             v.lines.push(Line::new("WinIsland", WHITE));
             return v;
@@ -604,6 +684,7 @@ impl View {
                 if t.playing { accent } else { WHITE },
             );
             if open {
+                l.primary = OpenPlayer;
                 l.sub = short(&t.artist, 22);
                 if t.previous {
                     l.add("Ι‹", Previous);
@@ -768,12 +849,8 @@ impl View {
             let mut l = Line::new(format!("File tray   ·   {}", tray.len()), accent);
             l.row = Row::Tray;
             if open {
-                l.primary = File(0);
-                l.sub = tray[0].label();
-                if tray.len() > 1 {
-                    l.add("", ToggleTray);
-                }
-                l.add("Remove", Remove(0));
+                v.split_drop = o.wifi_transfer;
+                v.set_tray(tray);
             }
             v.lines.push(l);
         }
@@ -785,7 +862,6 @@ impl View {
         timing: bool,
         o: &Options,
         receive: Option<&crate::localsend::receive::Status>,
-        tray: &[Item],
     ) {
         use crate::localsend::receive::Status;
         use Action::*;
@@ -865,6 +941,21 @@ impl View {
                     l.progress = Some(p);
                     l.add("Cancel", StopReceiving);
                 }
+                Status::Link(link) => {
+                    l.label = if o.names {
+                        link.site().to_owned()
+                    } else {
+                        "Received link".into()
+                    };
+                    l.sub = if o.names {
+                        link.url().into()
+                    } else {
+                        "Web link".into()
+                    };
+                    l.add("Open", OpenLink);
+                    l.add("Copy", CopyLink);
+                    l.add("×", StopReceiving);
+                }
                 Status::Done { count, paths } => {
                     l.label = if *count == 1
                         && o.names
@@ -882,8 +973,10 @@ impl View {
                     } else {
                         "Drag all to copy".into()
                     };
-                    if can_keep(o, tray, paths) {
-                        l.add("Keep", KeepReceived);
+                    if let [file] = paths.as_ref()
+                        && crate::transfer::allowed(file)
+                    {
+                        l.add("Open", OpenReceived);
                     }
                     l.add("Show", ShowReceived);
                     l.add("×", StopReceiving);
@@ -937,73 +1030,104 @@ impl View {
         }
         self.lines.splice(0..0, actions);
     }
-    /// The summary already shows the first file. Append only the remaining
-    /// items, keeping the summary and chevron anchored through both directions.
-    pub fn fit_tray(&mut self, tray: &[Item], menu: &mut TrayMenu, work_height: f32) {
-        self.list = TrayList::default();
-        let base = self.base_height();
-        let Some(summary) = self
-            .lines
-            .last_mut()
-            .filter(|l| l.row == Row::Tray && matches!(l.primary, Action::File(_)))
-        else {
-            *menu = TrayMenu::default();
-            return;
-        };
-        if tray.len() < 2 {
-            *menu = TrayMenu::default();
-            return;
-        }
-        let room = work_height - base - if self.floating { 24. } else { 14. };
-        let count = (1 + (room.max(0.) / ITEM_HEIGHT) as usize).min(tray.len());
-        menu.first = menu.first.min(tray.len() - count);
-        let first = if let Some((first, count)) = menu.batch(tray) {
-            summary.label = format!("File tray · Drag all {count}");
-            first
-        } else if menu.expanded {
-            menu.first
-        } else {
-            0
-        };
-        summary.sub = tray[first].label();
-        summary.primary = Action::File(first);
-        if let Some((_, action)) = summary.buttons.last_mut() {
-            *action = Action::Remove(first);
-        }
-        let mut rows = Vec::with_capacity(count - 1);
-        for (index, item) in tray.iter().enumerate().skip(menu.first + 1).take(count - 1) {
-            let mut row = Line::new(item.label(), 0xaebac4);
-            row.row = Row::Tray;
-            row.primary = Action::File(index);
-            row.add("Remove", Action::Remove(index));
-            rows.push(row);
-        }
-        self.list = TrayList {
-            menu: *menu,
-            total: tray.len(),
-            rows,
-        };
+    fn set_tray(&mut self, tray: &[Item]) {
+        self.drop_count = tray.len();
+        self.drop_items = tray.iter().map(Item::label).collect();
+        self.batch = tray
+            .iter()
+            .filter(|item| item.file_path().is_some())
+            .count()
+            > 1;
     }
-    pub fn base_height(&self) -> f32 {
-        HEADER_HEIGHT + self.lines.len() as f32 * ROW_HEIGHT
+    pub fn columns(&self) -> usize {
+        if self.split_drop { 3 } else { 4 }
     }
-    pub fn list_height(&self) -> f32 {
-        if self.list.menu.expanded {
-            self.list.height()
-        } else {
+    pub fn max_offset(&self) -> i32 {
+        self.drop_count.saturating_sub(self.columns()) as i32 * 120
+    }
+    pub fn fit_tray(&mut self, menu: &mut TrayMenu) {
+        menu.offset = menu.offset.clamp(0, self.max_offset());
+        self.tray_menu = *menu;
+    }
+    pub fn tray_y(&self) -> f32 {
+        if self.drop_target {
             0.
+        } else {
+            HEADER_HEIGHT - 2. + self.lines.len().saturating_sub(1) as f32 * ROW_HEIGHT
         }
     }
-    pub fn item_y(&self, index: usize, dy: f32) -> f32 {
-        self.base_height() - 2. + index as f32 * ITEM_HEIGHT + dy
+    pub fn panel(&self, layout: crate::transition::Layout) -> TrayLayout {
+        let divider = layout.width * DropZone::SEND_FRACTION;
+        let start = if self.split_drop {
+            divider + 4.
+        } else {
+            layout.left + 12.
+        };
+        let end = layout.left + layout.shell.width - 12.;
+        TrayLayout {
+            y: self.tray_y() + layout.dy,
+            bottom: layout.dy + layout.shell.height - 12.,
+            divider,
+            start,
+            end,
+            cell: ((end - start - 12.) / self.columns() as f32).max(1.),
+            offset: self.tray_menu.offset as f32 / 120.,
+        }
+    }
+    pub fn has_tray(&self) -> bool {
+        self.drop_count > 0 && !self.drop_target
+    }
+    fn tray_regions(&self, layout: crate::transition::Layout, areas: &mut Vec<Region>) {
+        let p = self.panel(layout);
+        let top = p.y + 38.;
+        let height = p.bottom - top;
+        if height < 80. {
+            return;
+        }
+        if self.batch {
+            areas.push(Region {
+                action: Action::DragTray,
+                x: layout.left + 12.,
+                y: p.y + 3.,
+                w: 116.,
+                h: 32.,
+            });
+        }
+        if self.split_drop {
+            areas.push(Region {
+                action: Action::StageTray,
+                x: layout.left + 12.,
+                y: top,
+                w: p.divider - layout.left - 16.,
+                h: height,
+            });
+        }
+        for i in 0..self.drop_count {
+            let x = p.tile(i);
+            let left = x.max(p.start + 6.);
+            let right = (x + p.cell).min(p.end - 6.);
+            if right - left < p.cell * 0.5 {
+                continue;
+            }
+            areas.push(Region {
+                action: Action::File(i),
+                x: left,
+                y: top + 2.,
+                w: right - left,
+                h: height - 4.,
+            });
+            let remove = p.remove(i);
+            if remove.x >= left && remove.x + remove.w <= right + 0.01 {
+                areas.push(remove);
+            }
+        }
     }
     pub fn size(&self, open: bool, options: &Options) -> (f64, f64) {
         if self.drop_target {
-            return if self.split_drop {
-                (392., 112.)
-            } else {
-                (330., 64.)
-            };
+            return (
+                if self.split_drop { 390. } else { 330. },
+                TRAY_HEIGHT.into(),
+            );
         }
         if self.card.is_some() {
             return (208., 38.);
@@ -1013,12 +1137,23 @@ impl View {
         }
         if open {
             return (
-                options.width as f64,
-                (self.base_height() + self.list_height()) as f64,
+                (options.width as f64).max(if self.has_tray() {
+                    if self.split_drop { 390. } else { 330. }
+                } else {
+                    0.
+                }),
+                (HEADER_HEIGHT
+                    + self.lines.len() as f32 * ROW_HEIGHT
+                    + if self.has_tray() {
+                        TRAY_HEIGHT - ROW_HEIGHT
+                    } else {
+                        0.
+                    }) as f64,
             );
         }
         match self.lines.first().map(|l| l.row) {
             None if self.is_idle(false) => (f64::from(options.display_width()), 38.),
+            Some(Row::Notice(w, h)) => (f64::from(w), f64::from(h)),
             Some(Row::Tray | Row::Share) => (216., 42.),
             Some(Row::Focus) => (207., 42.),
             Some(Row::Song {
@@ -1061,7 +1196,7 @@ impl View {
             && self.equalizer == other.equalizer
             && self.lines.len() == other.lines.len()
             && self.lines.iter().zip(&other.lines).all(|(a, b)| {
-                // Tray disclosure, scrolling and removal have local feedback.
+                // Tray scrolling and removal have local feedback.
                 // Do not fade the island header or other activities.
                 if matches!(
                     (a.row, b.row),
@@ -1086,9 +1221,14 @@ impl View {
     }
     pub fn clear_private_content(&mut self) {
         self.preview = None;
-        self.list = TrayList::default();
+        self.drop_items.clear();
+        self.folders = None;
+        self.drop_count = 0;
+        self.batch = false;
         for l in &mut self.lines {
-            if l.row == Row::Tray {
+            if matches!(l.row, Row::Notice(..)) && l.primary == Action::DragCard {
+                l.label.clear();
+            } else if l.row == Row::Tray {
                 l.sub = String::new();
             } else if matches!(l.row, Row::Share | Row::Receive) {
                 l.label = String::new();
@@ -1115,6 +1255,19 @@ impl View {
     ) -> usize {
         let areas = self.regions(layout);
         let next = index.min(areas.len().saturating_sub(1));
+        // An arrow can disappear at either end. Keep keyboard focus on the
+        // same action so repeated Enter presses cannot open another folder.
+        if previous.focus == Some(index)
+            && previous.folders.is_some()
+            && let Some(action) = previous.regions(layout).get(index).map(|r| r.action)
+            && action.is_folder_item()
+        {
+            return areas
+                .iter()
+                .position(|r| r.action == action)
+                .or_else(|| areas.iter().position(|r| r.action == Action::Folders))
+                .unwrap_or_default();
+        }
         if areas
             .get(next)
             .is_some_and(|r| r.action == Action::AcceptFiles)
@@ -1130,7 +1283,7 @@ impl View {
         if previous.focus == Some(index)
             && let Some(region) = areas.get(next)
             && let Action::Remove(item) = region.action
-            && (previous.list.total != self.list.total
+            && (previous.drop_count != self.drop_count
                 || previous.regions(layout).get(index).map(|r| r.action) != Some(region.action))
         {
             return areas
@@ -1140,10 +1293,10 @@ impl View {
         }
         next
     }
-    pub fn header(left: f32, width: f32) -> [Region; 3] {
+    pub fn header(&self, left: f32, width: f32) -> impl Iterator<Item = Region> {
         let gap = 8.;
-        let x = left + 15.;
-        let w = ((width - 30. - 32. - gap * 2.) / 2.).max(0.);
+        let count = if self.quick_folders { 3. } else { 2. };
+        let w = ((width - 30. - 32.) / count - gap).clamp(0., 80.);
         let button = |action, x, w| Region {
             action,
             x,
@@ -1151,11 +1304,16 @@ impl View {
             w,
             h: 32.,
         };
+        let x = left + 15.;
         [
-            button(Action::Receive, x, w),
-            button(Action::Timer, x + w + gap, w),
-            button(Action::Settings, x + 2. * (w + gap), 32.),
+            Some(button(Action::Receive, x, w)),
+            Some(button(Action::Timer, x + w + gap, w)),
+            self.quick_folders
+                .then(|| button(Action::Folders, x + 2. * (w + gap), w)),
+            Some(button(Action::Settings, left + width - 47., 32.)),
         ]
+        .into_iter()
+        .flatten()
     }
 
     pub fn regions(&self, layout: crate::transition::Layout) -> Vec<Region> {
@@ -1166,7 +1324,7 @@ impl View {
             return areas;
         }
         if self.card.is_none() && self.level.is_none() && open {
-            areas.extend(Self::header(left, w));
+            areas.extend(self.header(left, w));
         }
         let mut row = |line: &Line, x: f32, y: f32, width: f32, height: f32| {
             let start = areas.len();
@@ -1212,24 +1370,19 @@ impl View {
                         w,
                         ROW_HEIGHT,
                     )
-                } else {
+                } else if l.reveal(w) >= 0.95 {
                     row(l, left, layout.dy, w, h)
                 }
             }
-            if open && self.list.menu.expanded {
-                for (i, l) in self.list.rows.iter().enumerate() {
-                    row(l, left, self.item_y(i, layout.dy), w, ITEM_HEIGHT);
-                }
+            if open && self.has_tray() {
+                self.tray_regions(layout, &mut areas);
             }
         }
-        // Traverse the disclosure, then each filename and its own Remove.
-        if let Some(start) = areas.iter().position(|r| r.action.is_tray()) {
-            areas[start..].sort_by_key(|r| match r.action {
-                Action::ToggleTray => 0,
-                Action::File(i) => 1 + 2 * i,
-                Action::Remove(i) => 2 + 2 * i,
-                _ => usize::MAX,
-            });
+        if open
+            && layout.folders.y >= h
+            && let Some(strip) = &self.folders
+        {
+            areas.extend(strip.regions(layout.folders));
         }
         areas
     }
@@ -1262,7 +1415,7 @@ mod tests {
     use super::*;
     #[test]
     fn taps_respect_exact_controls_and_safety_boundaries() {
-        let header = View::header(0., 320.);
+        let header: Vec<_> = View::default().header(0., 320.).collect();
         let button = header[1];
         let target = |x, y| hit(&header, x, y, 100.).map(|v| v.1);
         assert_eq!(target(button.x - 2., 14.), Some(Action::Timer));
@@ -1276,17 +1429,32 @@ mod tests {
         }
     }
     #[test]
-    fn keep_requires_space_only_for_new_files() {
-        let o = Options {
-            limit: 2,
-            files: true,
-            ..Default::default()
-        };
-        let tray = [Item::File("one.txt".into())];
-        let batch = ["one.txt".into(), "two.txt".into(), "three.txt".into()];
-        assert!(!can_keep(&o, &tray, &batch[..1]));
-        assert!(can_keep(&o, &tray, &batch[..2]));
-        assert!(!can_keep(&o, &tray, &batch));
+    fn executable_and_multi_file_receipts_have_show_only() {
+        for paths in [
+            vec![std::env::current_exe().unwrap()],
+            vec!["one.pdf".into(), "two.pdf".into()],
+        ] {
+            let status = crate::localsend::receive::Status::Done {
+                count: paths.len(),
+                paths: paths.into(),
+            };
+            let mut v = View::default();
+            v.quick_actions(
+                TimerPicker::Closed,
+                false,
+                &Options::default(),
+                Some(&status),
+            );
+            assert_eq!(v.lines[0].primary, Action::DragReceived);
+            assert_eq!(
+                v.lines[0]
+                    .buttons
+                    .iter()
+                    .map(|(_, a)| *a)
+                    .collect::<Vec<_>>(),
+                [Action::ShowReceived, Action::StopReceiving]
+            );
+        }
     }
     #[test]
     fn active_mic_keeps_the_island_idle_and_expands_to_quick_actions() {
@@ -1334,6 +1502,7 @@ mod tests {
                 [
                     Action::Receive,
                     Action::Timer,
+                    Action::Folders,
                     Action::Settings,
                     Action::Mute
                 ]
@@ -1370,6 +1539,8 @@ mod tests {
         let v = render(None, false);
         assert!(v.bubble.is_none());
         assert_eq!(v.lines[0].label, "Track   ·   12:00");
+        assert_eq!(v.lines[0].primary, Action::Expand);
+        assert_eq!(render(None, true).lines[0].primary, Action::OpenPlayer);
         assert!(render(Some(&Alert::Done), false).card.is_some());
         assert!(
             render(None, true)
@@ -1387,7 +1558,7 @@ mod tests {
         assert!(!b.can_replace_hovered(&Alert::Done));
     }
 
-    fn tray_view(items: &[Item], menu: &mut TrayMenu, open: bool, available: f32) -> View {
+    fn tray_view(items: &[Item], menu: &mut TrayMenu, open: bool, _available: f32) -> View {
         let mut v = View::build(Content {
             audio: &Snapshot::default(),
             timer: "",
@@ -1404,7 +1575,7 @@ mod tests {
                 ..Options::default()
             },
         });
-        v.fit_tray(items, menu, available);
+        v.fit_tray(menu);
         v
     }
     fn tray_items(n: usize) -> Vec<Item> {
@@ -1481,11 +1652,11 @@ mod tests {
             assert!(matches!(picker, TimerPicker::Custom {minutes, ..} if minutes == expected));
         }
         let mut v = View::default();
-        v.quick_actions(picker, false, &Options::default(), None, &[]);
+        v.quick_actions(picker, false, &Options::default(), None);
         assert_eq!(controls(&v)[4].action, Action::EditMinutes);
         let mut next = View::default();
         picker.edit(Digit(5));
-        next.quick_actions(picker, false, &Options::default(), None, &[]);
+        next.quick_actions(picker, false, &Options::default(), None);
         assert!(v.same_body(&next));
     }
     #[test]
@@ -1494,17 +1665,18 @@ mod tests {
         let items = tray_items(2);
         let base = tray_view(&items, &mut TrayMenu::default(), true, 750.);
         let mut picker = base.clone();
-        picker.quick_actions(TimerPicker::Presets, false, &Options::default(), None, &[]);
+        picker.quick_actions(TimerPicker::Presets, false, &Options::default(), None);
         let controls_before = controls(&picker);
         assert_eq!(
             controls_before
                 .iter()
-                .take(8)
+                .take(9)
                 .map(|r| r.action)
                 .collect::<Vec<_>>(),
             [
                 Receive,
                 Timer,
+                Folders,
                 Settings,
                 StartTimer(5),
                 StartTimer(15),
@@ -1513,7 +1685,7 @@ mod tests {
                 CustomTimer
             ]
         );
-        assert!(matches!(picker.lines.last().unwrap().primary, File(0)));
+        assert!(controls_before.iter().any(|r| r.action == File(0)));
         let offer = crate::localsend::receive::Status::Offer {
             sender: "Test phone".into(),
             first: "report.pdf".into(),
@@ -1527,18 +1699,17 @@ mod tests {
             false,
             &Options::default(),
             Some(&offer),
-            &[],
         );
         let areas = controls(&incoming);
-        assert_eq!(areas[3].action, DeclineFiles);
-        assert_eq!(areas[4].action, AcceptFiles);
-        assert!(areas[3].x + areas[3].w <= areas[4].x);
+        assert_eq!(areas[4].action, DeclineFiles);
+        assert_eq!(areas[5].action, AcceptFiles);
+        assert!(areas[4].x + areas[4].w <= areas[5].x);
         let mut m = crate::idle::Motion::default();
         m.reduced = true;
         m.set_open(true);
         let layout = crate::transition::Scene::default().layout(m.step(0.));
-        assert_ne!(incoming.focus_index(&picker, layout, 4), 4);
-        assert_eq!(incoming.focus_index(&incoming, layout, 4), 4);
+        assert_ne!(incoming.focus_index(&picker, layout, 5), 5);
+        assert_eq!(incoming.focus_index(&incoming, layout, 5), 5);
         incoming.clear_private_content();
         assert!(
             incoming
@@ -1550,145 +1721,153 @@ mod tests {
     }
 
     #[test]
-    fn folded_drag_collects_files_across_pages_and_keeps_remove_individual() {
-        let mut items = tray_items(11);
-        items.insert(0, Item::Text("Loose note".into()));
-        let mut menu = TrayMenu {
-            expanded: true,
-            first: 6,
+    fn tray_and_media_controls_coexist_on_reopen() {
+        let items = tray_items(4);
+        let audio = Snapshot {
+            track: Some(crate::audio::Track {
+                toggle: true,
+                seek: true,
+                title: "Track".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
         };
-        let open = tray_view(&items, &mut menu, true, 200.);
-        assert_eq!(open.lines[0].primary, Action::File(6));
-        assert_eq!(menu.drag_items(&items, 6), items[6..7]);
-        assert_eq!(menu.drag_items(&items, 7), items[7..8]);
-        menu.toggle();
-        let folded = tray_view(&items, &mut menu, true, 200.);
-        assert!(folded.lines[0].label.contains("Drag all 11"));
-        assert_eq!(controls(&folded)[4].action, Action::File(1));
-        assert_eq!(controls(&folded)[5].action, Action::Remove(1));
-        assert_eq!(menu.drag_items(&items, 1), items[1..]);
-        let snapshot = menu.drag_items(&items, 1);
-        menu.remove(&mut items, 1);
-        assert_eq!(snapshot.len(), 11);
-        assert_eq!(items.len(), 11);
-        assert_eq!(items[0].label(), "Loose note");
-        assert_eq!(items[1].label(), "file-1.pdf");
-        assert_eq!(menu.drag_items(&items[..2], 0), items[..1]);
-        assert_eq!(menu.drag_items(&items[1..2], 0), items[1..2]);
-    }
-    #[test]
-    fn tray_shows_each_item_once_and_targets_the_correct_row() {
-        for n in [2, 6, 10, 12] {
-            let items = tray_items(n);
-            let mut menu = TrayMenu::default();
-            let closed = tray_view(&items, &mut menu, true, 750.);
-            assert_eq!(menu.drag_items(&items, 0), items);
-            assert_eq!(closed.size(true, &Default::default()).1, 106.);
+        let mut v = View::build(Content {
+            audio: &audio,
+            timer: "",
+            paused: false,
+            tray: &items,
+            send_queue: &[],
+            share: None,
+            alert: None,
+            drag: DropZone::None,
+            open: true,
+            focus: None,
+            options: &Options::default(),
+        });
+        assert_eq!(v.max_offset(), 120);
+        for offset in [0, 120] {
+            v.fit_tray(&mut TrayMenu { offset });
+            let areas = controls(&v);
+            for action in [
+                Action::OpenPlayer,
+                Action::Toggle,
+                Action::Sound,
+                Action::StageTray,
+                Action::DragTray,
+                Action::File(if offset == 0 { 0 } else { 3 }),
+            ] {
+                let r = areas.iter().find(|r| r.action == action).unwrap();
+                assert_eq!(
+                    hit(&areas, r.x + r.w * 0.5, r.y + r.h * 0.5, 300.)
+                        .unwrap()
+                        .1,
+                    action
+                );
+            }
             assert_eq!(
-                controls(&closed)
+                areas
                     .iter()
                     .filter(|r| matches!(r.action, Action::File(_)))
                     .count(),
-                1
+                3
             );
-            assert!(
-                !closed
-                    .lines
-                    .last()
-                    .unwrap()
-                    .buttons
-                    .iter()
-                    .any(|(label, _)| *label == "Next")
-            );
-            menu.toggle();
-            let v = tray_view(&items, &mut menu, true, 750.);
-            assert_eq!(
-                v.size(true, &Default::default()).1,
-                106. + (n - 1) as f64 * ITEM_HEIGHT as f64
-            );
-            assert!(v.same_activity(&closed));
-            assert_eq!(v.list.rows.len(), n - 1);
-            let areas = controls(&v);
-            assert_eq!(areas.len(), 4 + 2 * n);
-            assert_eq!(areas[3].action, Action::ToggleTray);
-            for i in 0..n {
-                let file = areas[4 + i * 2];
-                let remove = areas[5 + i * 2];
-                assert_eq!(file.action, Action::File(i));
-                assert_eq!(menu.drag_items(&items, i), items[i..=i]);
-                assert_eq!(remove.action, Action::Remove(i));
-                assert_eq!(file.y + file.h / 2., remove.y + remove.h / 2.);
-                assert!(file.x + file.w <= remove.x);
-                assert!(file.y + file.h <= v.size(true, &Default::default()).1 as f32);
+        }
+    }
+    #[test]
+    fn tray_pan_preserves_drag_targets_and_clamps_after_removal() {
+        let mut items = tray_items(11);
+        items.insert(0, Item::Text("Loose note".into()));
+        let mut menu = TrayMenu::default();
+        let v = tray_view(&items, &mut menu, true, 750.);
+        assert_eq!(TrayMenu::files(&items), items[1..]);
+        let height = v.size(true, &Default::default()).1 as f32;
+        assert_eq!(height, HEADER_HEIGHT + TRAY_HEIGHT);
+        let first = controls(&v)
+            .into_iter()
+            .find(|r| r.action == Action::File(0))
+            .unwrap();
+        assert!(menu.scroll(30, &v));
+        let moved = tray_view(&items, &mut menu, true, 750.);
+        assert!(
+            controls(&moved)
+                .iter()
+                .any(|r| r.action == Action::File(0) && r.w < first.w)
+        );
+        assert!(menu.scroll(2400, &v));
+        let last = tray_view(&items, &mut menu, true, 750.);
+        assert_eq!(menu.offset, 8 * 120);
+        assert!(!menu.scroll(1, &last));
+        let areas = controls(&last);
+        for i in 8..12 {
+            for action in [Action::File(i), Action::Remove(i)] {
+                let r = areas.iter().find(|r| r.action == action).unwrap();
                 assert_eq!(
-                    if i == 0 {
-                        &v.lines[0].sub
-                    } else {
-                        &v.list.rows[i - 1].label
-                    },
-                    &items[i].label()
+                    hit(&areas, r.x + r.w / 2., r.y + r.h / 2., height)
+                        .unwrap()
+                        .1,
+                    action
                 );
             }
-            menu.toggle();
-            assert_eq!(controls(&tray_view(&items, &mut menu, true, 750.)).len(), 6);
-            menu.toggle();
-            assert!(
-                tray_view(&items, &mut menu, false, 750.)
-                    .list
-                    .rows
-                    .is_empty()
-            );
-            assert!(!menu.expanded);
         }
-    }
-    #[test]
-    fn removing_a_middle_item_preserves_neighbors_and_closes_at_one() {
-        let mut items = tray_items(6);
-        let mut menu = TrayMenu::default();
-        menu.toggle();
-        menu.remove(&mut items, 3);
-        assert_eq!(items[3].label(), "file-4.pdf");
-        assert_eq!(items[2].label(), "file-2.pdf");
-        menu.remove(&mut items, 12);
-        assert_eq!(items.len(), 5);
-        assert!(menu.expanded);
-        while items.len() > 1 {
-            menu.remove(&mut items, 1);
-        }
-        let v = tray_view(&items, &mut menu, true, 600.);
-        assert!(!menu.expanded);
-        assert!(!controls(&v).iter().any(|r| r.action == Action::ToggleTray));
-        menu.remove(&mut items, 0);
-        assert!(tray_view(&items, &mut menu, true, 600.).lines.is_empty());
-    }
-    #[test]
-    fn small_work_area_can_reach_every_file() {
-        let mut menu = TrayMenu::default();
-        menu.toggle();
-        let mut items = tray_items(12);
-        let v = tray_view(&items, &mut menu, true, 315.);
-        assert_eq!(v.list.rows.len(), 5);
-        assert!(menu.scroll(-20, &v.list));
-        let v = tray_view(&items, &mut menu, true, 315.);
-        assert_eq!(v.lines[0].sub, "file-6.pdf");
-        assert_eq!(v.list.rows.last().unwrap().label, "file-11.pdf");
-        assert_eq!(controls(&v).last().unwrap().action, Action::Remove(11));
         menu.remove(&mut items, 11);
-        let v = tray_view(&items, &mut menu, true, 315.);
-        assert_eq!(menu.first, 5);
-        assert!(menu.scroll(10, &v.list));
-        assert_eq!(menu.first, 0);
+        let after = tray_view(&items, &mut menu, true, 750.);
+        assert_eq!(menu.offset, 7 * 120);
+        assert_eq!(
+            after.size(true, &Default::default()),
+            v.size(true, &Default::default())
+        );
+        assert!(menu.scroll(-2400, &after));
+        assert_eq!(menu.offset, 0);
+    }
+    #[test]
+    fn quick_folders_reserve_space_and_keep_keyboard_focus_on_the_arrow() {
+        let items = tray_items(12);
+        let mut menu = TrayMenu::default();
+        let mut v = tray_view(&items, &mut menu, true, 315.);
+        let mut options = Options::default();
+        for path in [r"C:\One", r"C:\Two", r"C:\Three", r"C:\Four"] {
+            options.pin_folder(path.into());
+        }
+        v.folders = Some(FolderStrip::new(&options, 0));
+        v.fit_tray(&mut menu);
+        assert_eq!(v.columns(), 4);
+        let mut motion = crate::idle::Motion::default();
+        motion.reduced = true;
+        motion.set_open(true);
+        motion.expanded = v.size(true, &options);
+        let mut scene = crate::transition::Scene::default();
+        scene.update(v.clone(), &motion, false);
+        let layout = scene.layout(motion.step(0.));
+        assert!(layout.height <= 315.);
+        let index = v
+            .regions(layout)
+            .iter()
+            .position(|r| r.action == Action::ScrollFolders(1))
+            .unwrap();
+        v.focus = Some(index);
+        let mut next = v.clone();
+        next.folders = Some(FolderStrip::new(&options, 1));
+        let new_index = next.focus_index(&v, layout, index);
+        assert_eq!(
+            next.regions(layout)[new_index].action,
+            Action::ScrollFolders(1)
+        );
+        next.focus = Some(new_index);
+        let mut last = next.clone();
+        last.folders = Some(FolderStrip::new(&options, 2));
+        let end = last.focus_index(&next, layout, new_index);
+        assert_eq!(last.regions(layout)[end].action, Action::Folders);
     }
     #[test]
     fn shifting_rows_never_retarget_keyboard_removal() {
-        let mut menu = TrayMenu {
-            expanded: true,
-            first: 0,
-        };
+        let mut menu = TrayMenu::default();
         let mut items = tray_items(6);
         let mut v = tray_view(&items, &mut menu, true, 200.);
         let mut m = crate::idle::Motion::default();
         m.set_open(true);
+        m.reduced = true;
+        m.expanded = v.size(true, &Options::default());
         let layout = crate::transition::Scene::default().layout(m.step(0.));
         let remove = controls(&v)
             .iter()
@@ -1696,7 +1875,7 @@ mod tests {
             .unwrap();
         v.focus = Some(remove);
         assert_eq!(v.focus_index(&v, layout, remove), remove);
-        assert!(menu.scroll(-1, &v.list));
+        assert!(menu.scroll(120, &v));
         let mut scrolled = tray_view(&items, &mut menu, true, 200.);
         let index = scrolled.focus_index(&v, layout, remove);
         assert_eq!(controls(&scrolled)[index].action, Action::File(2));
@@ -1708,28 +1887,12 @@ mod tests {
         assert_eq!(after.focus_index(&after, layout, remove), remove);
     }
     #[test]
-    fn one_row_work_area_still_allows_scrolling() {
-        let mut menu = TrayMenu {
-            expanded: true,
-            first: 0,
-        };
-        let items = tray_items(6);
-        for i in 0..items.len() {
-            let v = tray_view(&items, &mut menu, true, 130.);
-            assert!(v.list.rows.is_empty());
-            assert_eq!(controls(&v)[4].action, Action::File(i));
-            assert_eq!(v.lines[0].sub, items[i].label());
-            assert_eq!(menu.scroll(-1, &v.list), i + 1 < items.len());
-        }
-    }
-    #[test]
     fn private_tray_labels_are_not_retained_on_dismissal() {
         let items = vec![Item::Text("first".into()), Item::Text("second".into())];
         let mut menu = TrayMenu::default();
-        menu.toggle();
         let mut v = tray_view(&items, &mut menu, true, 750.);
         v.clear_private_content();
-        assert!(v.lines[0].sub.is_empty() && v.list.rows.is_empty());
+        assert!(v.lines[0].sub.is_empty() && v.drop_items.is_empty());
         let name = item_name("Résumé-2026-12-29-final-🟢.pdf", 16);
         assert!(name.starts_with("Résumé") && name.ends_with("🟢.pdf"));
         assert_eq!(name.chars().count(), 16);
@@ -1874,7 +2037,7 @@ mod tests {
             options: &o,
         });
         assert!(!tray_only.lines.iter().any(|l| l.row == Row::Share));
-        // Split drop target shows 348 x 68 when wifi_transfer is enabled.
+        // Split drop target shows both destinations when wifi_transfer is enabled.
         let split = View::build(Content {
             audio: &Snapshot::default(),
             timer: "",
@@ -1889,7 +2052,7 @@ mod tests {
             options: &o,
         });
         assert!(split.drop_target && split.split_drop && split.drop_zone == DropZone::Send);
-        assert_eq!(split.size(false, &Default::default()), (392., 112.));
+        assert_eq!(split.size(false, &Default::default()), (390., 132.));
         let sending = ShareSnapshot {
             peers: snap.peers.clone(),
             state: ShareState::Sending {

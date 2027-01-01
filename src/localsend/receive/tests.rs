@@ -125,6 +125,29 @@ fn bad_or_incomplete_body_never_becomes_a_file() {
 }
 
 #[test]
+fn buffered_receive_commits_the_tail_and_discards_aborted_writes() {
+    let rx = fixture();
+    let folder = &rx.0.folder;
+    let bytes = vec![0x5a; 128 * 1024 + 37];
+    for complete in [false, true] {
+        let mut temp = Temporary::new(folder, bytes.len() as u64).unwrap();
+        for chunk in bytes.chunks(4096) {
+            temp.out.as_mut().unwrap().write_all(chunk).unwrap();
+        }
+        assert_eq!(temp.out.as_ref().unwrap().buffer().len(), 37);
+        if complete {
+            temp.finish().unwrap();
+            let path = temp.publish(folder, "received.bin").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::remove_file(path).unwrap();
+        }
+        drop(temp);
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+    }
+    fs::remove_dir(folder).unwrap();
+}
+
+#[test]
 fn island_sender_and_receiver_transfer_two_files_over_tls() {
     let rx = fixture();
     let listener = TcpListener::bind((IP, 0)).unwrap();
@@ -196,4 +219,55 @@ fn island_sender_and_receiver_transfer_two_files_over_tls() {
     fs::remove_file(path).unwrap();
     fs::remove_file(second).unwrap();
     fs::remove_dir(&rx.0.folder).unwrap();
+}
+
+#[test]
+fn phone_links_preserve_urls_and_leave_documents_alone() {
+    let url = "https://example.org/p?q=2&lang=en#part";
+    for (name, mime, data, is_link) in [
+        ("Shared link.txt", "text/uri-list", url, true),
+        ("Shared text.txt", "application/octet-stream", url, true),
+        ("Shared text.txt", "application/octet-stream", "text", false),
+        ("Shared text.txt", "text/plain", url, false),
+        ("notes.txt", "application/octet-stream", url, false),
+        ("Shared link.txt", "text/uri-list", "file:///hello", false),
+    ] {
+        let mut session = Session::new(0, std::env::temp_dir().join(secret().unwrap()));
+        session.paired = true;
+        session.ready("PC".into());
+        let offer = serde_json::json!({"info":{"alias":"Phone"},"files":{"0":{"id":"0","fileName":name,"size":data.len(),"fileType":mime}}});
+        let response = session.prepare(IP, offer.to_string().as_bytes()).unwrap();
+        let grants: PrepareUploadResponse = serde_json::from_slice(&response).unwrap();
+        let q = format!(
+            "sessionId={}&fileId=0&token={}",
+            grants.session_id, grants.files["0"]
+        );
+        let file = session.grant(IP, &q, Some(data.len() as u64)).unwrap();
+        session.save(file, &mut data.as_bytes(), false).unwrap();
+        if is_link {
+            let Status::Link(link) = session.lock().status.clone() else {
+                panic!("URL became a file")
+            };
+            assert_eq!(link.url(), url);
+            assert_eq!(link.site(), "example.org");
+            assert!(!session.folder.exists());
+        } else {
+            let path = session.folder.join(name);
+            assert_eq!(fs::read_to_string(&path).unwrap(), data);
+            fs::remove_file(path).unwrap();
+            fs::remove_dir(session.folder).unwrap();
+        }
+    }
+    for bad in [
+        "https://",
+        "https:///path",
+        "ftp://host",
+        "https://a@b",
+        "http://a\nhttps://b",
+        "https://a\\b",
+        "https://a:99999",
+        "https://a/\u{202e}b",
+    ] {
+        assert!(WebLink::parse(bad.as_bytes()).is_none(), "{bad}");
+    }
 }
